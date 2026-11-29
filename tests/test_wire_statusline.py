@@ -185,3 +185,17 @@ def test_wiring_failed_saves_after_a_yes_writes_the_statusline(tmp_path, monkeyp
     mi.cmd_wire_save_failures(dry_run=False, assume_yes=False)
 
     assert "statusline" in json.loads(p.read_text())["statusLine"]["command"]
+
+
+def test_init_main_wires_save_failures_without_a_store(tmp_path, monkeypatch, capsys):
+    _home(tmp_path, monkeypatch)
+    p = _settings(tmp_path, {"hooks": {}})
+    before = p.read_text()
+    _tty(monkeypatch, False)
+    monkeypatch.setattr("sys.argv", ["memory_init.py", "--wire-save-failures",
+                                     "--store", str(tmp_path / "missing")])
+
+    mi.main()
+
+    assert "okfmem init --wire-save-failures --yes" in capsys.readouterr().out
+    assert p.read_text() == before

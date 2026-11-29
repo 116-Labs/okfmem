@@ -811,6 +811,15 @@ def test_statusline_wrap_runs_the_users_command_then_appends_the_piece(cap, caps
     assert capsys.readouterr().out.strip() == "mine:payload okfmem ⚠ 1 failed save"
 
 
+def test_okfmem_statusline_dispatches_to_the_failed_save_piece(cap):
+    path = cap.transcript([user("decided X", cap.repo)])
+    _fail(cap, cap.job(path, focus="X")[1])
+    result = subprocess.run([sys.executable, OKFMEM, "statusline", "--store", str(cap.store)],
+                            capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "okfmem ⚠ 1 failed save"
+
+
 def _run_pull(cap, monkeypatch, payload, *extra):
     import memory_pull
 
