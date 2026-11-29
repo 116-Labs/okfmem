@@ -1038,6 +1038,19 @@ def test_status_hints_okfmem_init_for_a_recorded_folder_that_exists(cap, monkeyp
     assert "run `okfmem init` in" in hint and cap.repo.name in hint
 
 
+def test_status_offers_dismissal_for_a_recorded_folder_outside_git(cap, monkeypatch):
+    plain = cap.tmp / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(cap.tmp))
+    _idle(cap.transcript([user("decided X", plain)]))
+    _open_floor(cap)
+    _sweep(cap)
+
+    hint = mc.hook_status_lines(str(cap.store))[-1]
+
+    assert "okfmem init" not in hint and "--outcome skipped" in hint
+
+
 def test_job_left_running_by_a_dead_worker_counts_as_an_attempt(cap):
     path = cap.transcript([user("decided X", cap.repo)])
     job, job_path = cap.job(path, focus="X")

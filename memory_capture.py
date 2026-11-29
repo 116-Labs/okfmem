@@ -1833,12 +1833,22 @@ def _settled(store, key, entry):
     return end > 0 and (mt.ledger_get(store, key) or {}).get("offset", 0) >= end
 
 
+def _in_git_repo(path):
+    try:
+        out = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"],
+                             capture_output=True, check=False)
+    except OSError:
+        return False
+    return out.returncode == 0
+
+
 def _settle_hint(store, key, entry):
-    """How to settle one skipped key; None for a record that names no transcript."""
+    """How to settle one skipped key; None when neither remedy applies to the record."""
     from memory_inbox import _quote_arg  # memory_inbox imports this module
 
     cwd, transcript = entry.get("cwd"), entry.get("transcript")
-    if isinstance(cwd, str) and os.path.isdir(cwd):
+    # `okfmem init` and registry overrides can only map a folder inside a git repo.
+    if isinstance(cwd, str) and os.path.isdir(cwd) and _in_git_repo(cwd):
         return f"  {key}: run `okfmem init` in {_quote_arg(cwd)}, or add a registry.json override for it"
     if not isinstance(transcript, str):
         return None
