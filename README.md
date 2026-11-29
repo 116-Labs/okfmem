@@ -226,7 +226,7 @@ Optional settings in `<store>/.okfmem/capture/config.json`. An automatic capture
 { "model_rates": { "sonnet": { "input_usd_per_mtok": 3.0, "output_usd_per_mtok": 15.0 } } }
 ```
 
-The rates above are an example; use your provider's current prices, keyed by the exact `capture_model` name. With a rate, the job's allowance is raised to the estimated cost of the capture call, and candidate pages (then the transcript slice) are cut when it cannot fit under the ceiling. Without one, the log says so and candidate pages are bounded to 30,000 bytes. A call that still runs out of budget is retried once with fewer candidate bytes. When that cannot fit either, the job fails with a `budget limitation` error. `okfmem status` and `okfmem capture --job` show each job's `cost_usd`.
+The rates above are an example; use your provider's current prices, keyed by the exact `capture_model` name. With a rate, the job's allowance is raised to the estimated cost of the capture call, and candidate pages (then the transcript slice) are cut when it cannot fit under the ceiling. Without one, the log says so and candidate pages are bounded to 30,000 bytes. A call that still runs out of budget is retried once with fewer candidate bytes. When that cannot fit either, the job fails with a `budget limitation` error. `okfmem status` shows one spend line per project (total `cost_usd`, job count and the latest finished job's cost); `okfmem capture --job ID` shows one job's `cost_usd`.
 
 ## How the Engine Maintains It
 
