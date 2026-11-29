@@ -663,6 +663,8 @@ def main():
                     help="session ID for writing baseline record in .okfmem/sessions/<session_id>.json")
     ap.add_argument("--no-views", action="store_true",
                     help="fetch only: do not recompile views/ after new commits")
+    ap.add_argument("--no-failed-notices", action="store_true",
+                    help="leave failed saves unannounced, for a caller that discards stdout")
     args = ap.parse_args()
 
     payload = _read_stdin_session_payload()
@@ -689,7 +691,7 @@ def main():
     if notice:
         say(notice)
 
-    for line in failed_save_notices(args.store):
+    for line in [] if args.no_failed_notices else failed_save_notices(args.store):
         say(line, failed=True)
 
     nudge = io.StringIO()

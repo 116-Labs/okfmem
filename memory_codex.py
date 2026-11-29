@@ -183,7 +183,8 @@ def main():
         )
         argv = [sys.executable, os.path.join(engine, module), "--store", args.store]
         if args.event == "SessionStart":
-            argv.append("--quiet")
+            # stdout is discarded below, so a notice printed here would be lost (#274).
+            argv += ["--quiet", "--no-failed-notices"]
         subprocess.run(
             argv,
             env={**os.environ, "OKFMEM_NO_STATUS": "1"},

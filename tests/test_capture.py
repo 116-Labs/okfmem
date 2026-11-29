@@ -843,6 +843,34 @@ def test_pull_prints_the_failed_save_notice_even_when_quiet(cap, capsys, monkeyp
     assert "your save of proj" in capsys.readouterr().out
 
 
+def test_the_codex_session_start_pull_leaves_a_failed_save_notice_unconsumed(
+        cap, capsys, monkeypatch):
+    import memory_codex
+    import memory_pull
+
+    path = cap.transcript([user("decided X", cap.repo)])
+    rid = _fail(cap, cap.job(path, focus="X")[1])
+    calls = []
+    with monkeypatch.context() as hook:
+        hook.chdir(cap.repo)
+        hook.delenv("OKFMEM_INTERNAL", raising=False)
+        hook.setattr(sys, "argv", ["memory_codex.py", "--event", "SessionStart",
+                                   "--store", str(cap.store)])
+        hook.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": str(cap.repo)})))
+        hook.setattr(memory_codex.subprocess, "run", lambda argv, **kw: calls.append(argv))
+        memory_codex.main()
+    [argv] = calls
+    assert argv[1].endswith("memory_pull.py")
+    monkeypatch.setattr(sys, "argv", argv[1:])
+    monkeypatch.setattr(memory_pull, "_read_stdin_session_payload", lambda: {})
+    with pytest.raises(SystemExit):
+        memory_pull.main()
+    assert "your save of" not in capsys.readouterr().out
+    assert "announced" not in cap.jobs()[0]
+    [line] = mc.failed_notices(str(cap.store))
+    assert "your save of proj" in line and f"--retry {rid}" in line
+
+
 def test_retry_requeues_a_failed_job_with_its_focus_and_a_replay_writes_no_duplicate(cap, capsys):
     _existing_page(cap)
     path = cap.transcript([user("zebra quokka", cap.repo)])
