@@ -186,21 +186,64 @@ def skipped_unresolvable_path(store):
     return os.path.join(capture_dir(store), "skipped-unresolvable.json")
 
 
-def record_unresolvable(store, key, cwd):
-    path = skipped_unresolvable_path(store)
+def _unresolvable_entries(store):
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        data = {"entries": {}}
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
-        data = {"entries": {}}
-    entries = data.setdefault("entries", {})
-    if key in entries:
-        return
+        with open(skipped_unresolvable_path(store), encoding="utf-8") as f:
+            entries = json.load(f)["entries"]
+        return {k: v for k, v in entries.items() if isinstance(v, dict)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
+def _write_unresolvable(store, entries):
+    os.makedirs(capture_dir(store), exist_ok=True)
+    _write_json(skipped_unresolvable_path(store), {"entries": entries})
+
+
+def record_unresolvable(store, key, cwd, transcript, recorded_cwd, size, attempted):
+    """Record a failed attempt; True when the key was not recorded before."""
+    entries = _unresolvable_entries(store)
+    new = key not in entries
     project = os.path.basename(os.path.normpath(cwd)) if isinstance(cwd, str) and cwd else "unknown"
-    entries[key] = {"project": project, "updated": _utc()}
-    _write_json(path, data)
+    usable = isinstance(recorded_cwd, str) and os.path.isabs(recorded_cwd)
+    entries[key] = {"project": project, "updated": attempted, "size": size,
+                    "cwd": recorded_cwd if usable else None, "transcript": transcript}
+    _write_unresolvable(store, entries)
+    return new
+
+
+def forget_unresolvable(store, key):
+    entries = _unresolvable_entries(store)
+    if entries.pop(key, None) is not None:
+        _write_unresolvable(store, entries)
+
+
+def _mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def _size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
+def _recorded_unchanged(entry, path, registry_mtime):
+    """True while neither the transcript grew nor registry.json changed since `entry`."""
+    if not entry or not isinstance(entry.get("size"), int):
+        return False
+    size = _size(path)
+    if size is None or size > entry["size"]:
+        return False
+    try:
+        updated = datetime.fromisoformat(entry["updated"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return False
+    return registry_mtime is None or registry_mtime <= updated
 
 
 def update_live_record(store, session, remove=False):
@@ -580,23 +623,39 @@ def trigger_catch_up(args, store, current_session=None, drain_existing=False):
         pending_before_sweep = drain_existing and any(
             job.get("status") in PENDING for _, job in iter_jobs(store))
         root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
-        queued = 0
-        for key, path, identity in mt.uncaptured(store, "claude-code", [root], CATCHUP_IDLE_S):
-            if (key in busy or queued >= CATCHUP_MAX_JOBS
-                    or identity.get("session") == current_session
-                    or _live_session(store, identity.get("session"))):
+        queued = unresolvable = 0
+        recorded = _unresolvable_entries(store)
+        registry_mtime = _mtime(os.path.join(store, "registry.json"))
+        for key, path, found in mt.uncaptured(store, "claude-code", [root], CATCHUP_IDLE_S):
+            if (key in busy or found.get("session") == current_session
+                    or _live_session(store, found.get("session"))):
                 continue
+            if _recorded_unchanged(recorded.get(key), path, registry_mtime):
+                unresolvable += 1
+                continue
+            if queued >= CATCHUP_MAX_JOBS:
+                continue
+            # Both taken before resolving, so a change during the attempt is retried.
+            attempted, size = datetime.now(timezone.utc).isoformat(), _size(path)
+            identity = found
             try:
                 identity, upto = resolve_identity(store, "claude-code", transcript=path)
                 enqueue(store, identity, upto, "catch-up", None,
                         defer_until_existing=pending_before_sweep)
             except (EnqueueError, OSError, ValueError) as e:
-                log(store, f"catch-up: {key} not queued: {e}")
                 if isinstance(e, EnqueueError) and str(e).startswith("no project resolves for cwd"):
-                    record_unresolvable(store, key, identity.get("cwd"))
+                    if not record_unresolvable(store, key, identity.get("cwd"), path,
+                                               found.get("cwd"), size, attempted):
+                        unresolvable += 1
+                        continue
+                log(store, f"catch-up: {key} not queued: {e}")
                 continue
+            if key in recorded:
+                forget_unresolvable(store, key)
             busy.add(key)
             queued += 1
+        if unresolvable:
+            log(store, f"catch-up: {unresolvable} unresolvable skipped")
         if queued or pending_before_sweep:
             if queued:
                 log(store, f"catch-up: queued {queued} session(s)")
@@ -1735,25 +1794,63 @@ def hook_status_lines(store):
     verified = any(job.get("trigger") in {"SessionEnd", "PreCompact", "catch-up"}
                    and job.get("status") not in PENDING for job in jobs)
     root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
+    entries = _unresolvable_entries(store)
+    registry_mtime = _mtime(os.path.join(store, "registry.json"))
+    pending = set()
     try:
-        backlog = sum(1 for _ in mt.uncaptured(store, "claude-code", [root], CATCHUP_IDLE_S))
+        for key, path, _ in mt.uncaptured(store, "claude-code", [root], CATCHUP_IDLE_S):
+            if _recorded_unchanged(entries.get(key), path, registry_mtime):
+                entries[key] = {**entries[key], "transcript": path}  # it may have moved
+            else:
+                pending.add(key)
+        backlog = len(pending)
     except (OSError, ValueError):
         backlog = "unavailable"
     lines = [f"capture hooks   {'configured' if configured else 'not configured'}; "
              f"{'verified active' if verified else 'not verified active'}; backlog {backlog}"]
-    try:
-        with open(skipped_unresolvable_path(store), encoding="utf-8") as f:
-            entries = json.load(f).get("entries", {})
-        counts = {}
-        for entry in entries.values():
-            project = str(entry.get("project") or "unknown")
-            counts[project] = counts.get(project, 0) + 1
-        if counts:
-            lines.append("capture skipped unresolved: " + ", ".join(
-                f"{project} {counts[project]}" for project in sorted(counts)))
-    except (OSError, ValueError, TypeError):
-        pass
+    skipped = {key: entry for key, entry in sorted(entries.items())
+               if key not in pending and not _settled(store, key, entry)}
+    counts = {}
+    for entry in skipped.values():
+        project = str(entry.get("project") or "unknown")
+        counts[project] = counts.get(project, 0) + 1
+    if counts:
+        lines.append("capture skipped unresolved: " + ", ".join(
+            f"{project} {counts[project]}" for project in sorted(counts)))
+        lines.extend(filter(None, (_settle_hint(store, k, v) for k, v in skipped.items())))
     return lines
+
+
+def _settled(store, key, entry):
+    """A recorded transcript that is gone or already covered by the ledger."""
+    transcript = entry.get("transcript")
+    if not isinstance(transcript, str):
+        return False
+    try:
+        end = complete_end(transcript)
+    except OSError:
+        return True
+    return end > 0 and (mt.ledger_get(store, key) or {}).get("offset", 0) >= end
+
+
+def _settle_hint(store, key, entry):
+    """How to settle one skipped key; None for a record that names no transcript."""
+    from memory_inbox import _quote_arg  # memory_inbox imports this module
+
+    cwd, transcript = entry.get("cwd"), entry.get("transcript")
+    if isinstance(cwd, str) and os.path.isdir(cwd):
+        return f"  {key}: run `okfmem init` in {_quote_arg(cwd)}, or add a registry.json override for it"
+    if not isinstance(transcript, str):
+        return None
+    try:
+        end = complete_end(transcript)
+    except OSError:
+        return None
+    if not end:
+        return None
+    store_part = "" if store == resolve_store() else f" --store {_quote_arg(store)}"
+    return (f"  {key}: dismiss with `okfmem capture --record --harness {key.split(':', 1)[0]} "
+            f"--transcript {_quote_arg(transcript)} --upto {end} --outcome skipped{store_part}`")
 
 
 # --- CLI ----------------------------------------------------------------------
