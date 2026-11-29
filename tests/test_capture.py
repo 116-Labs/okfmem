@@ -688,6 +688,18 @@ def test_overrun_capped_by_the_run_budget_leaves_the_job_queued(cap, monkeypatch
     mc.run_worker(str(cap.store))
     [job] = cap.jobs()
     assert job["status"] == "queued" and "error" not in job
+    assert not job.get("narrowed") and not job.get("budget_grant") and not job.get("attempts")
+
+
+def test_priced_estimate_over_the_remaining_run_budget_leaves_the_job_queued_without_a_call(cap, monkeypatch):
+    cap.config(model_rates={"sonnet": {"input_usd_per_mtok": 24, "output_usd_per_mtok": 2}},
+               run_budget_usd=0.3)
+    _small_slice_with_large_candidates(cap)
+    calls = _per_byte_runner(monkeypatch)
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "queued" and "error" not in job and calls == []
+    assert not job.get("narrowed") and not job.get("attempts")
 
 
 def test_bounded_candidates_count_long_line_excerpts_and_drop_pages_with_no_room(cap):

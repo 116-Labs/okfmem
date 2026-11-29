@@ -1066,6 +1066,8 @@ def _capture_call(store, cfg, job, opener, turns, chunk, budget):
                 break
             left = budget.job_left + _headroom(cfg, job)
             if need <= left:
+                if need > budget.run_left:
+                    raise RunBudgetReached()
                 _grant(job, budget, max(need - budget.job_left, 0.0))
                 break
             if smaller is None:
@@ -1081,6 +1083,8 @@ def _capture_call(store, cfg, job, opener, turns, chunk, budget):
             if focus or by_run:
                 raise
             raise _ceiling_reached(cfg) from None
+        if by_run and not focus:
+            raise RunBudgetReached() from None
         job["narrowed"] = True
         # A focus save gets half a job budget more; an automatic job, the rest of its ceiling.
         _grant(job, budget, job_budget(cfg, job) / 2 if focus else _headroom(cfg, job))
