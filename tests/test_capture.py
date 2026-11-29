@@ -615,18 +615,30 @@ def test_pull_as_the_session_start_hook_prints_json_with_a_user_visible_system_m
         cap, capsys, monkeypatch):
     path = cap.transcript([user("decided X", cap.repo)])
     rid = _fail(cap, cap.job(path, focus="X")[1])
-    _run_pull(cap, monkeypatch, {"hook_event_name": "SessionStart"}, "--quiet")
+    _run_pull(cap, monkeypatch, {"hook_event_name": "SessionStart"})
     doc = json.loads(capsys.readouterr().out)
     assert "proj" in doc["systemMessage"] and f"okfmem capture --retry {rid}" in doc["systemMessage"]
     context = doc["hookSpecificOutput"]
     assert context["hookEventName"] == "SessionStart"
     assert doc["systemMessage"] in context["additionalContext"]
+    assert "okfmem pull:" in context["additionalContext"]
+    assert "okfmem pull:" not in doc["systemMessage"]
 
 
-def test_pull_as_the_session_start_hook_without_failed_saves_has_no_system_message(
+def test_pull_as_the_session_start_hook_puts_other_lines_in_additional_context_only(
         cap, capsys, monkeypatch):
-    _run_pull(cap, monkeypatch, {"hook_event_name": "SessionStart"}, "--quiet")
-    assert "systemMessage" not in capsys.readouterr().out
+    import memory_inbox
+    import memory_pull
+
+    monkeypatch.setattr(memory_pull, "unlinked_repo_notice", lambda store: "unlinked notice")
+    pending = memory_inbox.DEFAULT_THRESHOLD + 1
+    monkeypatch.setattr(memory_inbox, "count_pending", lambda store: pending)
+    _run_pull(cap, monkeypatch, {"hook_event_name": "SessionStart"})
+    doc = json.loads(capsys.readouterr().out)
+    context = doc["hookSpecificOutput"]["additionalContext"]
+    assert "okfmem pull:" in context and "unlinked notice" in context
+    assert memory_inbox.nudge_line(pending) in context
+    assert "systemMessage" not in doc
 
 
 def test_pull_run_by_hand_keeps_plain_failed_save_lines(cap, capsys, monkeypatch):
