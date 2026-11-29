@@ -863,8 +863,9 @@ def test_the_codex_session_start_pull_leaves_a_failed_save_notice_unconsumed(
     assert argv[1].endswith("memory_pull.py")
     monkeypatch.setattr(sys, "argv", argv[1:])
     monkeypatch.setattr(memory_pull, "_read_stdin_session_payload", lambda: {})
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as done:
         memory_pull.main()
+    assert done.value.code == 0
     assert "your save of" not in capsys.readouterr().out
     assert "announced" not in cap.jobs()[0]
     [line] = mc.failed_notices(str(cap.store))
