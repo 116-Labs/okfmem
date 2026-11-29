@@ -49,12 +49,21 @@ DEFAULTS = {
     "cap_bytes": 200_000,
     "pages_cap_bytes": 60_000,
     "budget_usd": 0.50,
+    "max_budget_usd": 1.50,
     "focus_budget_usd": 1.50,
     "run_budget_usd": 2.00,
     "max_chunks_per_job": 3,
+    "model_rates": {},
+    "bytes_per_token": 3.0,
+    "output_reserve_tokens": 8000,
 }
+RATE_KEYS = ("input_usd_per_mtok", "output_usd_per_mtok")
 MAX_ATTEMPTS = 3
 NARROW_TURNS = 40
+# With no rate to estimate from, an automatic job bounds its candidate pages instead (#258).
+UNPRICED_PAGES_BYTES = 30_000
+NARROW_PAGES_DIVISOR = 4
+EXCERPT_BYTES = 4096
 MAX_NOTICES = 5
 # Above two 600 s model calls, so a live worker between heartbeats is never stale.
 LOCK_STALE_S = 30 * 60
@@ -273,14 +282,36 @@ def load_config(store):
         value = data.get(key)
         if value is None:
             continue
-        if isinstance(default, str) and isinstance(value, str) and value.strip():
+        if isinstance(default, dict):
+            cfg[key] = _model_rates(store, value)
+        elif isinstance(default, str) and isinstance(value, str) and value.strip():
             cfg[key] = value.strip()
-        elif (not isinstance(default, str) and isinstance(value, (int, float))
-              and not isinstance(value, bool) and value > 0):
+        elif not isinstance(default, str) and _positive(value):
             cfg[key] = type(default)(value)
         else:
             log(store, f"config {key} ignored: {value!r}")
+    if cfg["max_budget_usd"] < cfg["budget_usd"]:
+        log(store, f"config max_budget_usd {cfg['max_budget_usd']} is below budget_usd; "
+                   f"using {cfg['budget_usd']}")
+        cfg["max_budget_usd"] = cfg["budget_usd"]
     return cfg
+
+
+def _positive(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _model_rates(store, value):
+    if not isinstance(value, dict):
+        log(store, f"config model_rates ignored: {value!r}")
+        return {}
+    rates = {}
+    for model, entry in value.items():
+        if isinstance(entry, dict) and all(_positive(entry.get(k)) for k in RATE_KEYS):
+            rates[model] = {k: float(entry[k]) for k in RATE_KEYS}
+        else:
+            log(store, f"config model_rates {model!r} ignored: {entry!r}")
+    return rates
 
 
 # --- identity -----------------------------------------------------------------
@@ -847,8 +878,20 @@ def _focus_blockers(jobs, job):
 
 
 def job_budget(cfg, job):
-    base = cfg["focus_budget_usd"] if job.get("focus") else cfg["budget_usd"]
-    return base + float(job.get("budget_grant") or 0)
+    grant = float(job.get("budget_grant") or 0)
+    if job.get("focus"):
+        return cfg["focus_budget_usd"] + grant
+    return min(cfg["budget_usd"] + grant, cfg["max_budget_usd"])
+
+
+def _headroom(cfg, job):
+    """What an automatic job's allowance may still grow by."""
+    return max(cfg["max_budget_usd"] - job_budget(cfg, job), 0.0)
+
+
+def _grant(job, budget, amount):
+    job["budget_grant"] = float(job.get("budget_grant") or 0) + amount
+    budget.grant(amount)
 
 
 def process_job(store, cfg, owner, path, job, run_left):
@@ -863,7 +906,8 @@ def process_job(store, cfg, owner, path, job, run_left):
             return 0.0
     job.update(status="running", updated=_utc())
     _write_json(path, job)
-    budget = Budget(job_budget(cfg, job) - float(job.get("cost_usd") or 0), run_left)
+    spent = float(job.get("cost_usd") or 0) - float(job.get("spent_before_retry") or 0)
+    budget = Budget(job_budget(cfg, job) - spent, run_left)
     try:
         _run_job(store, cfg, owner, job, budget)
     except RunBudgetReached:
@@ -963,24 +1007,7 @@ def handle_chunk(store, cfg, owner, job, turns, start, end, budget):
         if verdict["decision"] == "skip":
             return f"triage: {str(verdict.get('reason') or '').strip()[:200]}"
         heartbeat(store, owner)
-    candidates = gather_candidates(store, job["project"], (focus or "") + "\n" + chunk,
-                                   cfg["pages_cap_bytes"], focus=focus)
-    state = read_state(store, job["project"])
-    if job.get("narrowed"):
-        chunk = mt.render_slice(turns[-NARROW_TURNS:])
-    text = _capture_input(store, job, opener, focus, chunk, state, candidates)
-    try:
-        reply = _call(store, job, cfg["capture_model"], "capture.md", text, CAPTURE_SCHEMA, budget)
-    except BudgetExceeded:
-        if job.get("narrowed"):
-            raise
-        # One retry on the focus notes plus the last turns, with half a job budget more to spend.
-        extra = job_budget(cfg, job) / 2
-        job.update(narrowed=True, budget_grant=float(job.get("budget_grant") or 0) + extra)
-        budget.grant(extra)
-        text = _capture_input(store, job, opener, focus, mt.render_slice(turns[-NARROW_TURNS:]),
-                              state, candidates)
-        reply = _call(store, job, cfg["capture_model"], "capture.md", text, CAPTURE_SCHEMA, budget)
+    reply, candidates, state = _capture_call(store, cfg, job, opener, turns, chunk, budget)
     reply, dropped = validate_capture(store, reply, job["project"], candidates)
     job["dropped"] = dropped
     heartbeat(store, owner)
@@ -1006,6 +1033,81 @@ def handle_chunk(store, cfg, owner, job, turns, start, end, budget):
     }
     _write_json(os.path.join(jobs_dir(store), f"{job['request_id']}.result.json"), result)
     return None
+
+
+def _capture_call(store, cfg, job, opener, turns, chunk, budget):
+    """The capture call and at most one smaller retry; returns (reply, candidates, state)."""
+    focus, model = job.get("focus"), cfg["capture_model"]
+    state = read_state(store, job["project"])
+    pages_cap = cfg["pages_cap_bytes"]
+    if not focus and model not in cfg["model_rates"]:
+        pages_cap = min(pages_cap, UNPRICED_PAGES_BYTES)
+        log(store, f"{job['request_id']}: no model_rates for {model!r}, allowance not estimated; "
+                   f"candidate pages bounded to {pages_cap} bytes")
+
+    def build(narrowed, cap):
+        candidates = gather_candidates(store, job["project"], (focus or "") + "\n" + chunk, cap,
+                                       focus=focus, bound_excerpts=not focus)
+        sliced = mt.render_slice(turns[-NARROW_TURNS:]) if narrowed else chunk
+        return _capture_input(store, job, opener, focus, sliced, state, candidates), candidates
+
+    narrowed = bool(job.get("narrowed"))
+    text, candidates = build(narrowed, pages_cap)
+    if not focus:
+        fewer = sum(len(c["text"].encode("utf-8")) for c in candidates) // NARROW_PAGES_DIVISOR
+        if narrowed:
+            pages_cap = fewer
+            text, candidates = build(True, pages_cap)
+            _grant(job, budget, _headroom(cfg, job))
+        # Shrink before spending when the estimate cannot fit under the ceiling.
+        for smaller in ((narrowed, fewer), (True, fewer), (True, 0), None):
+            need = _estimate_usd(cfg, model, "capture.md", text, CAPTURE_SCHEMA)
+            if need is None:
+                break
+            left = min(budget.job_left + _headroom(cfg, job), cfg["run_budget_usd"] - budget.spent)
+            if need <= left:
+                if need > budget.run_left:
+                    raise RunBudgetReached()
+                _grant(job, budget, max(need - budget.job_left, 0.0))
+                break
+            if smaller is None:
+                raise JobBudgetExhausted(
+                    f"budget limitation: the smallest capture input needs about ${need:.2f} with its "
+                    f"output reserve, ${left:.2f} left under max_budget_usd ${cfg['max_budget_usd']:.2f} "
+                    f"and run_budget_usd ${cfg['run_budget_usd']:.2f}")
+            text, candidates = build(*smaller)
+    by_run = budget.run_left < budget.job_left
+    try:
+        return _call(store, job, model, "capture.md", text, CAPTURE_SCHEMA, budget), candidates, state
+    except BudgetExceeded:
+        if narrowed:
+            if focus or by_run:
+                raise
+            raise _ceiling_reached(cfg) from None
+        if by_run and not focus:
+            raise RunBudgetReached() from None
+        job["narrowed"] = True
+        # A focus save gets half a job budget more; an automatic job, the rest of its ceiling.
+        _grant(job, budget, job_budget(cfg, job) / 2 if focus else _headroom(cfg, job))
+        if not focus and budget.job_left < MIN_CALL_USD:
+            raise _ceiling_reached(cfg) from None
+    return _capture_call(store, cfg, job, opener, turns, chunk, budget)
+
+
+def _ceiling_reached(cfg):
+    return JobBudgetExhausted("budget limitation: the reduced capture input did not fit under "
+                              f"max_budget_usd ${cfg['max_budget_usd']:.2f}")
+
+
+def _estimate_usd(cfg, model, prompt_name, text, schema):
+    """One call's cost from everything sent plus the output reserve; None for an unpriced model."""
+    rate = cfg["model_rates"].get(model)
+    if rate is None:
+        return None
+    sent = _prompt(prompt_name).rstrip() + "\n\n" + text + json.dumps(schema, separators=(",", ":"))
+    tokens = len(sent.encode("utf-8")) / cfg["bytes_per_token"]
+    return (tokens * rate["input_usd_per_mtok"]
+            + cfg["output_reserve_tokens"] * rate["output_usd_per_mtok"]) / 1_000_000
 
 
 def _prompt(name):
@@ -1090,8 +1192,9 @@ def _focus_pages(store, project, focus):
     return named + [p for p in _ranked_paths(store, project, focus)[:MAX_PAGES // 2] if p not in named]
 
 
-def gather_candidates(store, project, text, cap_bytes, focus=None):
-    """Up to 8 pages: the focus's own first, then memory_find's ranking; full text within `cap_bytes`."""
+def gather_candidates(store, project, text, cap_bytes, focus=None, bound_excerpts=False):
+    """Up to 8 pages: the focus's own first, then memory_find's ranking; full text within `cap_bytes`.
+    `bound_excerpts` counts excerpts against it too and leaves out a page that has no room."""
     paths = _focus_pages(store, project, focus) if focus else []
     paths += [p for p in _ranked_paths(store, project, text) if p not in paths]
     out, used = [], 0
@@ -1102,11 +1205,19 @@ def gather_candidates(store, project, text, cap_bytes, focus=None):
         entry = {"slug": os.path.basename(path)[:-3],
                  "path": os.path.relpath(path, store).replace(os.sep, "/"),
                  "sha256": hashlib.sha256(raw).hexdigest()}
-        if used + len(raw) <= cap_bytes:
-            used += len(raw)
+        size = len(body.encode("utf-8"))
+        if used + size <= cap_bytes:
+            used += size
             entry.update(text=body, excerpt_only=False)
         else:
-            entry.update(text="\n".join(body.splitlines()[:EXCERPT_LINES]), excerpt_only=True)
+            excerpt = "\n".join(body.splitlines()[:EXCERPT_LINES])
+            if bound_excerpts:
+                room = max(min(EXCERPT_BYTES, cap_bytes - used), 0)
+                excerpt = excerpt.encode("utf-8")[:room].decode("utf-8", errors="ignore")
+                if not excerpt:
+                    continue
+                used += len(excerpt.encode("utf-8"))
+            entry.update(text=excerpt, excerpt_only=True)
         out.append(entry)
     return out
 
@@ -1638,7 +1749,9 @@ def failed_notices(store):
 def requeue(store, path, job):
     for key in ("error", "cursor", "outcome", "announced", "dropped", "apply_attempts"):
         job.pop(key, None)
-    job.update(status="queued", attempts=0, cost_usd=0.0, replay=True, updated=_utc())
+    # `cost_usd` keeps every spent dollar; the allowance counts only what follows this retry.
+    job.update(status="queued", attempts=0, spent_before_retry=float(job.get("cost_usd") or 0),
+               replay=True, updated=_utc())
     _write_json(path, job)
     log(store, f"{job['request_id']}: requeued for retry")
 
@@ -1665,7 +1778,8 @@ def retry_jobs(args, store):
 def show_job(args, store):
     for _, job in iter_jobs(store):
         if job["request_id"] == args.job:
-            print(json.dumps({k: job.get(k) for k in ("request_id", "status", "error", "outcome", "dropped")}))
+            out = {k: job.get(k) for k in ("request_id", "status", "error", "outcome", "dropped")}
+            print(json.dumps({**out, "cost_usd": float(job.get("cost_usd") or 0)}))
             return 0
     print(f"okfmem capture: no job {args.job}", file=sys.stderr)
     return 4
@@ -1686,7 +1800,7 @@ def retry_failed_hint(store, project):
 
 
 def status_lines(store):
-    """`okfmem status` lines: per-project queued/failed counts and the latest outcome."""
+    """`okfmem status` lines: per-project counts and latest outcome, then each job's cost."""
     jobs = [job for _, job in iter_jobs(store)]
     if not jobs:
         return ["capture   never run"]
@@ -1707,6 +1821,8 @@ def status_lines(store):
             tail = f"last {last.get('status')} {last.get('updated')}" + (f" — {detail}" if detail else "")
         retry = f" (`{retry_failed_hint(store, project)}`)" if failed else ""
         lines.append(f"capture   {project}: queued {queued}, failed {failed}{retry}; {tail}")
+        lines += [f"capture     {j['request_id']}: cost_usd {float(j.get('cost_usd') or 0):.6f}"
+                  for j in sorted(group, key=lambda j: j["request_id"])]
     ahead = _ahead_of_upstream(store) if any(j.get("saves") for j in jobs) else 0
     if ahead:
         lines.append(f"capture   unpushed: {ahead} commit(s); `okfmem sync` pushes them")

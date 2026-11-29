@@ -210,6 +210,24 @@ If the AI needs more context, it `grep`s the durable `<slug>.md` pages reference
 ### 3. Capture & Sync (End of Session)
 The AI is instructed to capture insights into new `<slug>.md` pages and update `STATE.md` before the session ends. 
 
+#### Background capture budget
+
+Optional settings in `<store>/.okfmem/capture/config.json`. An automatic capture job (one with no user-requested focus) starts with `budget_usd` and never gets more than `max_budget_usd` in total, counting every call, failed call, retry and chunk. `okfmem capture --retry` starts a new allowance. User-requested saves use `focus_budget_usd`. `run_budget_usd` still caps one worker run.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `budget_usd` | `0.50` | Base allowance of an automatic job |
+| `max_budget_usd` | `1.50` | Ceiling of an automatic job; never below `budget_usd` |
+| `model_rates` | `{}` | USD per million tokens, per model name |
+| `bytes_per_token` | `3.0` | Byte-to-token conversion for the estimate (lower is more cautious) |
+| `output_reserve_tokens` | `8000` | Output tokens added to the estimate |
+
+```json
+{ "model_rates": { "sonnet": { "input_usd_per_mtok": 3.0, "output_usd_per_mtok": 15.0 } } }
+```
+
+The rates above are an example; use your provider's current prices, keyed by the exact `capture_model` name. With a rate, the job's allowance is raised to the estimated cost of the capture call, and candidate pages (then the transcript slice) are cut when it cannot fit under the ceiling. Without one, the log says so and candidate pages are bounded to 30,000 bytes. A call that still runs out of budget is retried once with fewer candidate bytes. When that cannot fit either, the job fails with a `budget limitation` error. `okfmem status` and `okfmem capture --job` show each job's `cost_usd`.
+
 ## How the Engine Maintains It
 
 The `okfmem` CLI handles maintenance so your AI doesn't have to. 

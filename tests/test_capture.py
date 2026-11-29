@@ -573,6 +573,179 @@ def test_a_second_budget_overrun_is_not_retried_again(cap):
     assert cap.jobs()[0]["status"] == "queued" and cap.jobs()[0]["attempts"] == 1
 
 
+def _per_byte_runner(monkeypatch, per_byte=0.000008):
+    """Synthetic rates, not provider prices: triage costs $0.01, capture $0.01 plus `per_byte`."""
+    calls = []
+
+    def run(model, prompt, input_file, schema, budget_usd, cwd):
+        if schema is mc.TRIAGE_SCHEMA:
+            return TRIAGE_SAVE["reply"], 0.01
+        text = Path(input_file).read_text(encoding="utf-8")
+        cost = 0.01 + per_byte * len(text.encode("utf-8"))
+        calls.append(SimpleNamespace(text=text, cap=budget_usd))
+        if cost > budget_usd:
+            raise mc.BudgetExceeded("claude failed: error_max_budget_usd", budget_usd)
+        return reply(page(slug="fresh-note")), cost
+
+    monkeypatch.setitem(mc.RUNNERS, "claude", run)
+    return calls
+
+
+def _small_slice_with_large_candidates(cap):
+    """A 13,000-byte slice and four matching pages of 15,000 bytes each, queued by SessionEnd."""
+    for i in range(4):
+        text = (f"---\nname: Runner image pinning {i}\ndescription: pin the runner image\ntype: project\n"
+                "labels: [repo:proj]\n---\n\n" + "runner image pinning detail\n" * 600)
+        (cap.store / "pages" / f"runner-image-{i}.md").write_bytes(text.encode()[:15_000])
+    opener = "pin the runner image"
+    long = ("runner image pinning decision " * 500)[:12_999 - len(f"USER: {opener}\nUSER: ")] + "x"
+    path = cap.transcript([user(opener, cap.repo), user(long, cap.repo)])
+    turns, _, _ = mt.read_since("claude-code", path, 0, mc.DEFAULTS["cap_bytes"])
+    assert len(mt.render_slice(turns).encode()) == 13_000
+    _session_end_job(cap, path)
+
+
+def _candidate_section(text):
+    return text.split("## Candidate pages", 1)[1].split("## Other existing page slugs", 1)[0]
+
+
+def test_small_slice_with_60kb_of_candidates_completes_inside_the_base_budget(cap, monkeypatch):
+    _small_slice_with_large_candidates(cap)
+    calls = _per_byte_runner(monkeypatch)
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "captured", job.get("error")
+    assert job["cost_usd"] <= mc.DEFAULTS["budget_usd"]
+    [call] = calls
+    assert len(_candidate_section(call.text).encode()) < mc.UNPRICED_PAGES_BYTES + 1000
+    assert "runner-image-3" in call.text
+    log = (cap.store / ".okfmem" / "capture" / "capture.log").read_text(encoding="utf-8")
+    assert "no model_rates for 'sonnet'" in log
+
+
+def test_priced_model_raises_the_allowance_to_the_estimate_and_keeps_every_candidate(cap, monkeypatch):
+    cap.config(model_rates={"sonnet": {"input_usd_per_mtok": 24, "output_usd_per_mtok": 2}})
+    _small_slice_with_large_candidates(cap)
+    calls = _per_byte_runner(monkeypatch)
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "captured", job.get("error")
+    [call] = calls
+    assert call.text.count("(full)") == 4
+    assert mc.DEFAULTS["budget_usd"] < call.cap < mc.DEFAULTS["max_budget_usd"]
+    assert job["cost_usd"] <= mc.DEFAULTS["max_budget_usd"]
+
+
+def test_automatic_overrun_retries_once_with_fewer_candidate_bytes_inside_the_ceiling(cap, monkeypatch):
+    _small_slice_with_large_candidates(cap)
+    calls = _per_byte_runner(monkeypatch, per_byte=0.00002)
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "captured", job.get("error")
+    first, second = calls
+    assert len(_candidate_section(second.text)) < len(_candidate_section(first.text)) / 2
+    assert first.cap + 0.01 == pytest.approx(mc.DEFAULTS["budget_usd"])
+    assert 0.01 + first.cap + second.cap == pytest.approx(mc.DEFAULTS["max_budget_usd"])
+    assert job["cost_usd"] <= mc.DEFAULTS["max_budget_usd"]
+    assert _result(cap, job)["inputs"]["pages"]["runner-image-0"]["excerpt_only"] is True
+
+
+def test_automatic_job_that_cannot_fit_after_the_retry_fails_naming_the_limitation(cap, monkeypatch):
+    _small_slice_with_large_candidates(cap)
+    calls = _per_byte_runner(monkeypatch, per_byte=0.001)
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "failed" and "budget limitation" in job["error"]
+    assert len(calls) == 2 and job["cost_usd"] == pytest.approx(mc.DEFAULTS["max_budget_usd"])
+
+
+def test_priced_input_that_cannot_fit_the_ceiling_fails_without_a_capture_call(cap, monkeypatch):
+    cap.config(model_rates={"sonnet": {"input_usd_per_mtok": 3000, "output_usd_per_mtok": 15}})
+    _small_slice_with_large_candidates(cap)
+    calls = _per_byte_runner(monkeypatch)
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "failed" and "budget limitation" in job["error"]
+    assert calls == [] and job["cost_usd"] == 0.01
+
+
+def test_priced_input_over_the_ceiling_is_shrunk_before_the_call(cap, monkeypatch):
+    cap.config(model_rates={"sonnet": {"input_usd_per_mtok": 24, "output_usd_per_mtok": 2}},
+               max_budget_usd=0.5)
+    _small_slice_with_large_candidates(cap)
+    calls = _per_byte_runner(monkeypatch)
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "captured", job.get("error")
+    [call] = calls
+    assert call.text.count("(full)") == 1 and job["cost_usd"] <= 0.5
+
+
+def test_overrun_capped_by_the_run_budget_leaves_the_job_queued(cap, monkeypatch):
+    cap.config(run_budget_usd=0.2)
+    _small_slice_with_large_candidates(cap)
+    _per_byte_runner(monkeypatch)
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "queued" and "error" not in job
+    assert not job.get("narrowed") and not job.get("budget_grant") and not job.get("attempts")
+
+
+def test_priced_estimate_over_the_remaining_run_budget_leaves_the_job_queued_without_a_call(cap, monkeypatch):
+    cap.config(model_rates={"sonnet": {"input_usd_per_mtok": 24, "output_usd_per_mtok": 2}})
+    _small_slice_with_large_candidates(cap)
+    calls = _per_byte_runner(monkeypatch)
+    [(path, job)] = list(mc.iter_jobs(str(cap.store)))
+    mc.process_job(str(cap.store), mc.load_config(str(cap.store)), {}, path, job, 0.29)
+    [job] = cap.jobs()
+    assert job["status"] == "queued" and "error" not in job and calls == []
+    assert not job.get("narrowed") and not job.get("attempts")
+
+
+def test_priced_estimate_over_the_whole_run_budget_shrinks_the_input_instead_of_waiting(cap, monkeypatch):
+    cap.config(model_rates={"sonnet": {"input_usd_per_mtok": 24, "output_usd_per_mtok": 2}},
+               run_budget_usd=0.3)
+    _small_slice_with_large_candidates(cap)
+    calls = _per_byte_runner(monkeypatch)
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "captured", job.get("error")
+    [call] = calls
+    assert call.cap <= 0.3 and len(_candidate_section(call.text).encode()) < 20_000
+
+
+def test_bounded_candidates_count_long_line_excerpts_and_drop_pages_with_no_room(cap):
+    for i in range(3):
+        (cap.store / "pages" / f"zebra-{i}.md").write_text("zebra quokka " * 5000, encoding="utf-8")
+    store = str(cap.store)
+    bounded = mc.gather_candidates(store, "proj", "zebra quokka", 6000, bound_excerpts=True)
+    assert [len(c["text"].encode()) for c in bounded] == [mc.EXCERPT_BYTES, 6000 - mc.EXCERPT_BYTES]
+    assert all(c["excerpt_only"] for c in bounded)
+    assert mc.gather_candidates(store, "proj", "zebra quokka", 0, bound_excerpts=True) == []
+
+
+def test_config_keeps_the_ceiling_at_least_the_base_and_ignores_a_bad_rate(cap):
+    cap.config(budget_usd=2.0, model_rates={"sonnet": {"input_usd_per_mtok": 3}})
+    cfg = mc.load_config(str(cap.store))
+    assert cfg["max_budget_usd"] == 2.0 and cfg["model_rates"] == {}
+
+
+def test_job_and_status_show_cost_and_a_retry_keeps_it_with_a_new_allowance(cap, capsys):
+    path = cap.transcript([user("decided X", cap.repo)])
+    cap.job(path)
+    cap.respond([{**TRIAGE_SAVE, "cost": 0.495}, TRIAGE_SKIP])
+    mc.run_worker(str(cap.store))
+    rid = cap.jobs()[0]["request_id"]
+    assert mc.main(["--job", rid, "--store", str(cap.store)]) == 0
+    assert json.loads(capsys.readouterr().out)["cost_usd"] == 0.495
+    assert f"capture     {rid}: cost_usd 0.495000" in mc.status_lines(str(cap.store))
+    assert mc.main(["--retry", rid, "--store", str(cap.store)]) == 0
+    mc.run_worker(str(cap.store))
+    [job] = cap.jobs()
+    assert job["status"] == "skipped" and job["cost_usd"] == pytest.approx(0.505)
+    assert float(_flag(cap.calls()[-1]["argv"], "--max-budget-usd")) == pytest.approx(0.50)
+
+
 def _fail(cap, job_path, error="job budget exhausted"):
     data = json.loads(Path(job_path).read_text())
     data.update(status="failed", error=error)
@@ -699,7 +872,7 @@ def test_status_quotes_a_project_name_with_spaces_in_the_retry_command(cap):
     data = json.loads(Path(jpath).read_text())
     data.update(status="failed", project="my project")
     Path(jpath).write_text(json.dumps(data))
-    [line] = mc.status_lines(str(cap.store))
+    line = mc.status_lines(str(cap.store))[0]
     assert '--retry-failed "--project=my project"`' in line
 
 
@@ -709,7 +882,7 @@ def test_status_keeps_a_leading_hyphen_project_as_the_flag_value(cap):
     data = json.loads(Path(jpath).read_text())
     data.update(status="failed", project="-notes")
     Path(jpath).write_text(json.dumps(data))
-    [line] = mc.status_lines(str(cap.store))
+    line = mc.status_lines(str(cap.store))[0]
     assert "--retry-failed --project=-notes`" in line
     assert mc._parser().parse_args(
         ["--retry-failed", "--project=-notes"]).project == "-notes"
@@ -719,7 +892,7 @@ def test_status_names_a_store_that_is_not_the_default_in_the_retry_command(cap, 
     path = cap.transcript([user("decided X", cap.repo)])
     _fail(cap, cap.job(path)[1])
     monkeypatch.setenv("OKFMEM_STORE", str(tmp_path / "other store"))
-    [line] = mc.status_lines(str(cap.store))
+    line = mc.status_lines(str(cap.store))[0]
     import memory_inbox as mx
     assert f"--retry-failed --store {mx._quote_arg(str(cap.store))} --project=proj`" in line
 
@@ -727,7 +900,7 @@ def test_status_names_a_store_that_is_not_the_default_in_the_retry_command(cap, 
 def test_status_names_the_retry_command_next_to_a_failed_count(cap):
     path = cap.transcript([user("decided X", cap.repo)])
     _fail(cap, cap.job(path)[1])
-    [line] = mc.status_lines(str(cap.store))
+    line = mc.status_lines(str(cap.store))[0]
     assert "failed 1 (`okfmem capture --retry-failed --project=proj`)" in line
 
 
@@ -822,7 +995,7 @@ def test_status_lines_show_per_project_counts_and_latest_outcome(cap, capsys):
     mc.run_worker(str(cap.store))
     cap.job(path)
     lines = mc.status_lines(str(cap.store))
-    assert len(lines) == 1
+    assert len(lines) == 1 + len(cap.jobs())
     assert lines[0].startswith("capture   proj: queued 1, failed 0; last skipped")
     mi.cmd_status(str(cap.store))
     assert "capture   proj: queued 1, failed 0; last skipped" in capsys.readouterr().out
