@@ -207,7 +207,7 @@ def test_conflicted_dirty_state_is_not_staged_or_committed(env):
 def test_drain_replays_a_captured_job_and_saved_jobs_stay_saved(env, monkeypatch):
     job = env.make([page()])
     monkeypatch.setattr(mc, "heartbeat", lambda *_: True)
-    mc.drain(env.store, {}, "owner", set(), 0.0)
+    mc.drain(env.store, mc.DEFAULTS, "owner", set(), {"run": 0.0, "retry": 0.0})
     assert mc.iter_jobs(env.store)[0][1]["status"] == "saved" and ledger_offset(env) == 10
     resumed = {"request_id": "saved", "harness": "claude-code", "transcript": job["transcript"],
                "fingerprint": "fp", "ledger_key": "claude-code:s1", "upto": 0,

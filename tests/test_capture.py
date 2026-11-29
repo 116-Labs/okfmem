@@ -924,6 +924,110 @@ def test_worker_runs_a_requeued_focus_job_before_an_older_automatic_job(cap, cap
     assert "zebra-focus" in cap.calls()[0]["stdin"]
 
 
+def _focus_jobs_costing_ninety_cents(cap, fail=False, count=4, failing=()):
+    for n in range(count):
+        path = cap.transcript([user("decided X", cap.repo, sid=f"s{n}")], sid=f"s{n}")
+        _, jpath = cap.job(path, focus=f"focus-{n}")
+        if fail or n in failing:
+            _fail(cap, jpath)
+    cap.respond([{"reply": reply(page(slug=f"note-{n}")), "cost": 0.9} for n in range(count)])
+
+
+def test_retry_failed_batch_above_the_run_budget_finishes_without_another_trigger(cap, capsys):
+    _focus_jobs_costing_ninety_cents(cap, fail=True)
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    assert "worst case $9.00, capped at $9.00" in capsys.readouterr().err
+    mc.run_worker(str(cap.store))
+    assert sorted(j["status"] for j in cap.jobs()) == ["captured"] * 4
+    assert sum(j["cost_usd"] for j in cap.jobs()) > mc.DEFAULTS["run_budget_usd"]
+
+
+def test_retry_budget_caps_a_requeued_batch_and_leaves_the_rest_queued(cap):
+    _focus_jobs_costing_ninety_cents(cap, fail=True)
+    cap.config(retry_budget_usd=1.5)
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    mc.run_worker(str(cap.store))
+    assert sorted(j["status"] for j in cap.jobs()) == ["captured", "captured", "queued", "queued"]
+
+
+def test_retry_budget_holds_across_worker_runs(cap):
+    _focus_jobs_costing_ninety_cents(cap, fail=True)
+    cap.config(retry_budget_usd=1.5)
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    mc.run_worker(str(cap.store))
+    mc.run_worker(str(cap.store))
+    assert sorted(j["status"] for j in cap.jobs()) == ["captured", "captured", "queued", "queued"]
+
+
+@pytest.mark.parametrize("earlier_still_queued", [False, True])
+def test_a_new_retry_batch_carries_allowance_only_for_earlier_jobs_still_queued(cap, capsys, earlier_still_queued):
+    _focus_jobs_costing_ninety_cents(cap, fail=True, count=2)
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    if not earlier_still_queued:
+        mc.run_worker(str(cap.store))
+        assert [(j["status"], j.get("error")) for j in cap.jobs()] == [("captured", None)] * 2
+    path = cap.transcript([user("decided Y", cap.repo, sid="later")], sid="later")
+    _fail(cap, cap.job(path, focus="later")[1])
+    capsys.readouterr()
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    err = capsys.readouterr().err
+    left = mc.retry_left(str(cap.store), mc.load_config(str(cap.store)))
+    assert "capped at $2.25 (retry_budget_usd)" in err
+    if earlier_still_queued:
+        assert "workers may spend up to $6.75, counting $4.50 left for earlier retried jobs" in err
+        assert left == pytest.approx(6.75)
+    else:
+        assert "workers may spend" not in err
+        assert left == pytest.approx(2.25)
+
+
+def test_retried_jobs_finish_next_to_ordinary_jobs_that_stop_at_the_run_budget(cap):
+    _focus_jobs_costing_ninety_cents(cap, count=7, failing={4, 5, 6})
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    for path in sorted((cap.store / ".okfmem" / "capture" / "jobs").glob("*.json")):
+        job = json.loads(path.read_text())
+        if not job.get("retry"):
+            job["updated"] = "9999-01-01T00:00:00+00:00"
+            path.write_text(json.dumps(job))
+    store = str(cap.store)
+    # One pass only: `run_worker` loops again and would hide a pass that stopped at the first used-up pool.
+    mc.drain(store, mc.load_config(store), mc.acquire_lock(store), set(), {"run": 0.0, "retry": 0.0})
+    by_focus = {j["focus"]: j["status"] for j in cap.jobs()}
+    assert all(by_focus[f"focus-{n}"] == "captured" for n in (4, 5, 6))
+    assert sorted(by_focus[f"focus-{n}"] for n in range(4)) == ["captured"] * 3 + ["queued"]
+
+
+def test_a_retried_job_out_of_allowance_mid_job_logs_the_retry_budget(cap):
+    _, jpath = cap.job(cap.transcript([user("decided X", cap.repo)]))
+    rid = _fail(cap, jpath)
+    cap.config(retry_budget_usd=0.5)
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    cap.respond([{**TRIAGE_SAVE, "cost": 0.6}])
+    mc.run_worker(str(cap.store))
+    log = (cap.store / ".okfmem" / "capture" / "capture.log").read_text(encoding="utf-8")
+    assert f"{rid}: retry budget reached, stays queued" in log
+    assert [j["status"] for j in cap.jobs()] == ["queued"]
+
+
+def test_jobs_not_requeued_stay_under_the_run_budget(cap):
+    _focus_jobs_costing_ninety_cents(cap)
+    mc.run_worker(str(cap.store))
+    assert sorted(j["status"] for j in cap.jobs()) == ["captured", "captured", "captured", "queued"]
+
+
+def test_status_names_the_worker_command_while_jobs_sit_queued_with_no_worker(cap):
+    cap.job(cap.transcript([user("decided X", cap.repo)]))
+    line = mc.status_lines(str(cap.store))[0]
+    assert "queued 1 (no worker running; `okfmem capture --worker` runs up to $2.00 of it)" in line
+
+
+def test_status_has_no_worker_hint_while_a_live_worker_holds_the_lock(cap):
+    cap.job(cap.transcript([user("decided X", cap.repo)]))
+    assert mc.acquire_lock(str(cap.store)) is not None
+    line = mc.status_lines(str(cap.store))[0]
+    assert "no worker running" not in line and "queued 1," in line
+
+
 def test_status_quotes_a_project_name_with_spaces_in_the_retry_command(cap):
     path = cap.transcript([user("decided X", cap.repo)])
     _, jpath = cap.job(path)
@@ -1052,6 +1156,7 @@ def test_status_lines_show_per_project_counts_and_latest_outcome(cap, capsys):
     cap.job(path)
     mc.run_worker(str(cap.store))
     cap.job(path)
+    assert mc.acquire_lock(str(cap.store)) is not None
     lines = mc.status_lines(str(cap.store))
     assert len(lines) == 1 + len(cap.jobs())
     assert lines[0].startswith("capture   proj: queued 1, failed 0; last skipped")

@@ -9,7 +9,7 @@
                    [--outcome saved|skipped] [--store PATH]
     okfmem capture --retry REQUEST_ID | --retry-failed [--project P] [--store PATH]
     okfmem capture --job REQUEST_ID [--store PATH]   # one job's status as JSON
-    okfmem capture --worker [--store PATH]        # internal: started detached by a trigger
+    okfmem capture --worker [--store PATH]        # drain the queue now (up to run_budget_usd)
 
 A trigger writes an immutable job to <store>/.okfmem/capture/jobs/ and starts a
 detached worker. The worker reads the job's transcript slice in bounded chunks,
@@ -52,6 +52,7 @@ DEFAULTS = {
     "max_budget_usd": 1.50,
     "focus_budget_usd": 1.50,
     "run_budget_usd": 2.00,
+    "retry_budget_usd": 10.00,
     "max_chunks_per_job": 3,
     "model_rates": {},
     "bytes_per_token": 3.0,
@@ -305,6 +306,26 @@ def _write_json(path, data):
         json.dump(data, f, indent=2, sort_keys=True)
         f.write("\n")
     os.replace(tmp, path)
+
+
+def _allowance_path(store):
+    return os.path.join(capture_dir(store), "retry-allowance.json")
+
+
+def retry_left(store, cfg):
+    """Retry spend still allowed across workers; a worker starting with no record gets the full cap (#261)."""
+    try:
+        with open(_allowance_path(store), encoding="utf-8") as f:
+            return max(0.0, float(json.load(f)["left"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return float(cfg["retry_budget_usd"])
+
+
+def _set_retry_left(store, left):
+    try:
+        _write_json(_allowance_path(store), {"left": max(0.0, left)})
+    except OSError as e:
+        log(store, f"retry allowance not saved: {e}")
 
 
 def load_config(store):
@@ -869,18 +890,16 @@ class Budget:
 
 def run_worker(store):
     cfg = load_config(store)
-    seen, spent = set(), 0.0
+    seen, spent = set(), {"run": 0.0, "retry": 0.0}
     while True:
         owner = acquire_lock(store)
         if owner is None:
             log(store, "worker: lock held by a live worker, leaving jobs queued")
             return 0
         try:
-            spent = drain(store, cfg, owner, seen, spent)
+            drain(store, cfg, owner, seen, spent)
         finally:
             release_lock(store, owner)
-        if spent >= cfg["run_budget_usd"] - MIN_CALL_USD:
-            return 0
         # A job that arrived after this pass started would otherwise wait for the next trigger.
         if not any(job.get("status") == "queued" and job["request_id"] not in seen
                    for _, job in iter_jobs(store)):
@@ -888,6 +907,8 @@ def run_worker(store):
 
 
 def drain(store, cfg, owner, seen, spent):
+    """`spent` maps "run"/"retry" to this worker's spend; jobs `requeue` stamped draw on the retry allowance (#261)."""
+    reached = set()
     for _, job in iter_jobs(store):
         if job.get("status") == "captured" and heartbeat(store, owner):
             apply_result(store, job)
@@ -913,19 +934,26 @@ def drain(store, cfg, owner, seen, spent):
                 continue
             seen.add(rid)
             continue
-        if spent >= cfg["run_budget_usd"] - MIN_CALL_USD:
-            log(store, "worker: run budget reached, remaining jobs stay queued")
-            break
+        pool = "retry" if job.get("retry") else "run"
+        limit = cfg["run_budget_usd"] if pool == "run" else spent[pool] + retry_left(store, cfg)
+        if spent[pool] >= limit - MIN_CALL_USD:
+            if pool not in reached:
+                reached.add(pool)
+                log(store, f"worker: {pool} budget reached, remaining {pool} jobs stay queued")
+            seen.add(rid)
+            continue
         if not heartbeat(store, owner):
             log(store, "worker: lost the lock, stopping")
             break
         seen.add(rid)
-        spent += process_job(store, cfg, owner, path, job, cfg["run_budget_usd"] - spent)
+        cost = process_job(store, cfg, owner, path, job, limit - spent[pool], pool)
+        spent[pool] += cost
+        if pool == "retry":
+            _set_retry_left(store, retry_left(store, cfg) - cost)
         if job.get("status") == "captured":
             apply_result(store, job)
         if job.get("status") == "captured":
             awaiting.add(job.get("ledger_key"))
-    return spent
 
 
 def _focus_blockers(jobs, job):
@@ -953,7 +981,7 @@ def _grant(job, budget, amount):
     budget.grant(amount)
 
 
-def process_job(store, cfg, owner, path, job, run_left):
+def process_job(store, cfg, owner, path, job, run_left, pool="run"):
     if job.get("status") == "running":
         # Only a worker that died mid-job leaves this; count it so a crash cannot loop forever.
         job["attempts"] = int(job.get("attempts") or 0) + 1
@@ -971,7 +999,7 @@ def process_job(store, cfg, owner, path, job, run_left):
         _run_job(store, cfg, owner, job, budget)
     except RunBudgetReached:
         job["status"] = "queued"
-        log(store, f"{job['request_id']}: run budget reached, stays queued")
+        log(store, f"{job['request_id']}: {pool} budget reached, stays queued")
     except JobBudgetExhausted as e:
         job.update(status="failed", error=str(e))
         log(store, f"{job['request_id']}: failed: {e}")
@@ -1818,7 +1846,7 @@ def requeue(store, path, job):
         job.pop(key, None)
     # `cost_usd` keeps every spent dollar; the allowance counts only what follows this retry.
     job.update(status="queued", attempts=0, spent_before_retry=float(job.get("cost_usd") or 0),
-               replay=True, updated=_utc())
+               replay=True, retry=True, updated=_utc())
     _write_json(path, job)
     log(store, f"{job['request_id']}: requeued for retry")
 
@@ -1834,9 +1862,20 @@ def retry_jobs(args, store):
         picked = [(p, j) for p, j in jobs if j.get("status") == "failed"
                   and (not args.project or j.get("project") == args.project)]
         picked.sort(key=lambda pair: not pair[1].get("focus"))
+    # Read before `requeue` stamps the picked jobs: only an earlier batch keeps its allowance.
+    waiting = any(j.get("retry") and j.get("status") in PENDING for _, j in jobs)
     for path, job in picked:
         requeue(store, path, job)
     if picked:
+        cfg = load_config(store)
+        worst = sum(job_budget(cfg, job) * 1.5 for _, job in picked)
+        capped = min(worst, cfg["retry_budget_usd"])
+        carried = retry_left(store, cfg) if waiting and os.path.exists(_allowance_path(store)) else 0.0
+        _set_retry_left(store, capped + carried)
+        total = (f"; workers may spend up to ${capped + carried:.2f}, counting ${carried:.2f} "
+                 "left for earlier retried jobs" if carried else "")
+        print(f"okfmem capture: {len(picked)} job(s) requeued; worst case ${worst:.2f}, "
+              f"capped at ${capped:.2f} (retry_budget_usd){total}", file=sys.stderr)
         _spawn_or_log(store)
     print(json.dumps({"status": "requeued", "request_ids": [j["request_id"] for _, j in picked]}))
     return 0
@@ -1862,8 +1901,18 @@ def retry_failed_hint(store, project):
     starts with `-` stays the flag's value."""
     from memory_inbox import _quote_arg  # memory_inbox imports this module
 
-    store_part = "" if store == resolve_store() else f" --store {_quote_arg(store)}"
-    return f"okfmem capture --retry-failed{store_part} {_quote_arg('--project=' + project)}"
+    return f"okfmem capture --retry-failed{_store_part(store)} {_quote_arg('--project=' + project)}"
+
+
+def _store_part(store):
+    from memory_inbox import _quote_arg  # memory_inbox imports this module
+
+    return "" if store == resolve_store() else f" --store {_quote_arg(store)}"
+
+
+def _worker_alive(store):
+    held, mtime = _read_lock(_lock_path(store))
+    return held is not None and not lock_stale(held, mtime)
 
 
 def status_lines(store):
@@ -1875,6 +1924,8 @@ def status_lines(store):
     for job in jobs:
         by_project.setdefault(str(job.get("project") or "?"), []).append(job)
     lines = []
+    worker_alive = _worker_alive(store)
+    run_budget = load_config(store)["run_budget_usd"]
     for project in sorted(by_project):
         group = by_project[project]
         queued = sum(j.get("status") in PENDING for j in group)
@@ -1886,8 +1937,10 @@ def status_lines(store):
         else:
             detail = last.get("error") if last.get("status") == "failed" else last.get("outcome")
             tail = f"last {last.get('status')} {last.get('updated')}" + (f" — {detail}" if detail else "")
+        idle = f" (no worker running; `okfmem capture --worker{_store_part(store)}` " \
+               f"runs up to ${run_budget:.2f} of it)" if queued and not worker_alive else ""
         retry = f" (`{retry_failed_hint(store, project)}`)" if failed else ""
-        lines.append(f"capture   {project}: queued {queued}, failed {failed}{retry}; {tail}")
+        lines.append(f"capture   {project}: queued {queued}{idle}, failed {failed}{retry}; {tail}")
         lines += [f"capture     {j['request_id']}: cost_usd {float(j.get('cost_usd') or 0):.6f}"
                   for j in sorted(group, key=lambda j: j["request_id"])]
     ahead = _ahead_of_upstream(store) if any(j.get("saves") for j in jobs) else 0
@@ -1993,7 +2046,8 @@ def _settle_hint(store, key, entry):
 def _parser():
     ap = argparse.ArgumentParser(prog="okfmem capture", description=__doc__.splitlines()[0])
     mode = ap.add_mutually_exclusive_group(required=False)
-    mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--worker", action="store_true",
+                      help="run a worker in the foreground: drain queued jobs, up to run_budget_usd of them")
     mode.add_argument("--stdin-hook", action="store_true",
                       help="read a session-end hook payload from stdin and queue it (always exits 0)")
     mode.add_argument("--now", action="store_true", help="queue one session now")
