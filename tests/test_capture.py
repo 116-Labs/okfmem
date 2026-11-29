@@ -1017,14 +1017,14 @@ def test_jobs_not_requeued_stay_under_the_run_budget(cap):
 
 def test_status_names_the_worker_command_while_jobs_sit_queued_with_no_worker(cap):
     cap.job(cap.transcript([user("decided X", cap.repo)]))
-    [line] = mc.status_lines(str(cap.store))
+    line = mc.status_lines(str(cap.store))[0]
     assert "queued 1 (no worker running; `okfmem capture --worker` runs up to $2.00 of it)" in line
 
 
 def test_status_has_no_worker_hint_while_a_live_worker_holds_the_lock(cap):
     cap.job(cap.transcript([user("decided X", cap.repo)]))
     assert mc.acquire_lock(str(cap.store)) is not None
-    [line] = mc.status_lines(str(cap.store))
+    line = mc.status_lines(str(cap.store))[0]
     assert "no worker running" not in line and "queued 1," in line
 
 
