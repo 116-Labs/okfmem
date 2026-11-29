@@ -924,6 +924,51 @@ def test_worker_runs_a_requeued_focus_job_before_an_older_automatic_job(cap, cap
     assert "zebra-focus" in cap.calls()[0]["stdin"]
 
 
+def _focus_jobs_costing_ninety_cents(cap, fail=False):
+    for n in range(4):
+        path = cap.transcript([user("decided X", cap.repo, sid=f"s{n}")], sid=f"s{n}")
+        _, jpath = cap.job(path, focus=f"focus-{n}")
+        if fail:
+            _fail(cap, jpath)
+    cap.respond([{"reply": reply(page(slug=f"note-{n}")), "cost": 0.9} for n in range(4)])
+
+
+def test_retry_failed_batch_above_the_run_budget_finishes_without_another_trigger(cap, capsys):
+    _focus_jobs_costing_ninety_cents(cap, fail=True)
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    assert "worst case $9.00, capped at $9.00" in capsys.readouterr().err
+    mc.run_worker(str(cap.store))
+    assert sorted(j["status"] for j in cap.jobs()) == ["captured"] * 4
+    assert sum(j["cost_usd"] for j in cap.jobs()) > mc.DEFAULTS["run_budget_usd"]
+
+
+def test_retry_budget_caps_a_requeued_batch_and_leaves_the_rest_queued(cap):
+    _focus_jobs_costing_ninety_cents(cap, fail=True)
+    cap.config(retry_budget_usd=1.5)
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    mc.run_worker(str(cap.store))
+    assert sorted(j["status"] for j in cap.jobs()) == ["captured", "captured", "queued", "queued"]
+
+
+def test_jobs_not_requeued_stay_under_the_run_budget(cap):
+    _focus_jobs_costing_ninety_cents(cap)
+    mc.run_worker(str(cap.store))
+    assert sorted(j["status"] for j in cap.jobs()) == ["captured", "captured", "captured", "queued"]
+
+
+def test_status_names_the_worker_command_while_jobs_sit_queued_with_no_worker(cap):
+    cap.job(cap.transcript([user("decided X", cap.repo)]))
+    [line] = mc.status_lines(str(cap.store))
+    assert "queued 1 (no worker running; `okfmem capture --worker` runs up to $2.00 of it)" in line
+
+
+def test_status_has_no_worker_hint_while_a_live_worker_holds_the_lock(cap):
+    cap.job(cap.transcript([user("decided X", cap.repo)]))
+    assert mc.acquire_lock(str(cap.store)) is not None
+    [line] = mc.status_lines(str(cap.store))
+    assert "no worker running" not in line and "queued 1," in line
+
+
 def test_status_quotes_a_project_name_with_spaces_in_the_retry_command(cap):
     path = cap.transcript([user("decided X", cap.repo)])
     _, jpath = cap.job(path)
@@ -1052,6 +1097,7 @@ def test_status_lines_show_per_project_counts_and_latest_outcome(cap, capsys):
     cap.job(path)
     mc.run_worker(str(cap.store))
     cap.job(path)
+    assert mc.acquire_lock(str(cap.store)) is not None
     lines = mc.status_lines(str(cap.store))
     assert len(lines) == 1 + len(cap.jobs())
     assert lines[0].startswith("capture   proj: queued 1, failed 0; last skipped")

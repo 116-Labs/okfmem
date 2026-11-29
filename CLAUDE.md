@@ -90,6 +90,7 @@ okfmem capture --now --harness claude-code --session ID   # queue a job; a detac
 okfmem capture --record --harness codex --session ID --upto N   # after a foreground save: the ledger covers the session to N
 okfmem capture --retry ID     # requeue one failed save; --retry-failed [--project P] requeues every failed job, focus saves first
 okfmem capture --job ID       # one job's status as JSON (the save skill's once-only check)
+okfmem capture --worker       # drain the queue in the foreground, up to run_budget_usd (retried jobs: retry_budget_usd)
 
 python3 scripts/gate_test.py     # pool test gate: win32 runs `-m os_real` serially, other platforms the full suite (`-n auto`)
 OKFMEM_TEST_SLICE=full python3 scripts/gate_test.py   # force the full suite anywhere (`os_real` forces the slice)
