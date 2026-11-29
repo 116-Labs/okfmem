@@ -494,6 +494,8 @@ in `$CODEX_HOME/hooks.json`, preserving unrelated hooks. **Open `/hooks` and
 review/trust the exact definitions** before they can run. Changed definitions
 need renewed trust. Managed policy can disable hooks; `okfmem status` reports
 configuration separately from execution, which must be verified in Codex.
+The Codex SessionStart pull discards its output, so it leaves a failed-save
+notice unconsumed for the next Claude Code or by-hand `okfmem pull`.
 Older runtimes retain instruction/skill recall and manual `okfmem pull --quiet`
 and `okfmem consolidate`. Legacy `notify` is not a lifecycle substitute.
 Codex hook payloads enter a dedicated boundary: transcript_path is discarded,
