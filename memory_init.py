@@ -2973,6 +2973,75 @@ def cmd_wire_statusline(dry_run):
         print(f"{glyph('warn')} statusline  {action}")
 
 
+_FAILED_SAVES_RE = re.compile(r"okfmem\"?\s+statusline\b")
+
+
+def failed_saves_command(existing=None):
+    """The statusLine command that shows failed saves, wrapping `existing` when given."""
+    engine = os.path.dirname(os.path.realpath(__file__))
+    cmd = f'"{sys.executable}" "{os.path.join(engine, "okfmem")}" statusline'
+    if not existing:
+        return cmd
+    quoted = subprocess.list2cmdline([existing]) if os.name == "nt" else shlex.quote(existing)
+    return f"{cmd} --wrap {quoted}"
+
+
+def wire_failed_saves_statusline(dry_run):
+    """Show `okfmem ⚠ N failed saves` in Claude Code's statusLine, composing with an existing
+    command (run first, piece appended) and never replacing it. Rung-2: the caller confirms.
+
+    Returns (action, path): 'added' (no statusLine), 'composed' (wrapped the existing one),
+    'present', 'no-claude', or 'skip (...)'."""
+    claude_dir = os.path.join(os.path.expanduser("~"), ".claude")
+    if not os.path.isdir(claude_dir):
+        return ("no-claude", None)
+    settings = os.path.join(claude_dir, "settings.json")
+    data = {}
+    if os.path.exists(settings):
+        try:
+            with open(settings, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return ("skip (settings.json unreadable — wire manually)", settings)
+    if not isinstance(data, dict):
+        return ("skip (settings.json not an object — wire manually)", settings)
+    existing = data.get("statusLine")
+    if existing and not (isinstance(existing, dict) and isinstance(existing.get("command"), str)):
+        return ("skip (statusLine is not a command — wire manually)", settings)
+    if existing and _FAILED_SAVES_RE.search(existing["command"]):
+        return ("present", settings)
+    if existing:
+        data["statusLine"] = {**existing, "command": failed_saves_command(existing["command"])}
+        action = "composed"
+    else:
+        data["statusLine"] = {"type": "command", "command": failed_saves_command()}
+        action = "added"
+    if not dry_run:
+        _write_settings_json(claude_dir, settings, data)
+    return (action, settings)
+
+
+def cmd_wire_save_failures(dry_run, assume_yes):
+    """`okfmem init --wire-save-failures`: ask [y/N], then wire; non-interactive prints the command."""
+    manual = "Add it later with:  okfmem init --wire-save-failures --yes"
+    action, path = wire_failed_saves_statusline(dry_run=True)
+    if action in ("present", "no-claude") or action.startswith("skip"):
+        print(f"{glyph('warn' if action.startswith('skip') else 'ok')} statusline  "
+              f"{'failed-save piece already wired' if action == 'present' else action}")
+        return
+    if dry_run:
+        print(f"{glyph('chg')} statusline  would wire the failed-save piece, {action} "
+              f"({_short(path)})")
+        return
+    question = ("Show failed saves in your Claude Code statusline"
+                + (" (composed with your existing one)?" if action == "composed" else "?"))
+    if not _prompt_yes_no(question, assume_yes=assume_yes, non_interactive=not sys.stdin.isatty(),
+                          manual_hint=manual):
+        return
+    action, path = wire_failed_saves_statusline(dry_run=False)
+    print(f"{glyph('chg')} statusline  failed-save piece {action} ({_short(path)})")
+
+
 def _indent(text, prefix):
     return "\n".join(prefix + ln if ln else ln for ln in text.split("\n"))
 
@@ -4401,6 +4470,12 @@ def main():
         "interactively.",
     )
     ap.add_argument(
+        "--wire-save-failures",
+        action="store_true",
+        help="opt-in: show `okfmem ⚠ N failed saves` in Claude Code's statusLine, "
+        "composed with any existing command (asks [y/N]; --yes answers).",
+    )
+    ap.add_argument(
         "--statusline-state",
         action="store_true",
         help="print a one-word probe of the current statusline "
@@ -4482,6 +4557,10 @@ def main():
     if args.wire_statusline:
         # Targeted opt-in step; independent of a store (needs only ~/.claude).
         cmd_wire_statusline(args.dry_run)
+        return
+
+    if args.wire_save_failures:
+        cmd_wire_save_failures(args.dry_run, args.yes)
         return
 
     if args.agy_grant_state:

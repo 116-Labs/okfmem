@@ -28,6 +28,9 @@ Usage:
                  [--transcript PATH] [--focus FILE] [--store PATH]
                                                  # queue a session for background capture
                                                  # on a cheap, tool-less model — #184
+  okfmem statusline [--wrap CMD] [--store PATH]  # `okfmem ⚠ N failed saves` for a status line;
+                                                 # prints nothing when no save has failed
+  okfmem init --wire-save-failures [--yes]       # add it to your Claude Code statusLine
   okfmem --version                               # also `okfmem version`
   okfmem inbox push <dir> --source NAME [--repo R] [--ref T] [--machine M] [--json]
   okfmem inbox pull                              # candidate pages pushed from
@@ -122,6 +125,8 @@ def main():
     cmd, rest = argv[0], argv[1:]
     if cmd == "status":
         cmd, rest = "init", ["--status"] + rest
+    elif cmd == "statusline":
+        cmd, rest = "capture", ["--statusline"] + rest
 
     if cmd in MODULES:
         target = os.path.join(HERE, MODULES[cmd])

@@ -268,6 +268,8 @@ okfmem init --wire-statusline
 ```
 It sets your Claude Code `statusLine` to the badge **only when you have none** — an existing/custom statusline is never clobbered; instead it prints a guarded compose snippet to paste in (mirrors how a caveman-style badge is delegated). The badge scripts (`okfmem-statusline.sh`, and `okfmem-statusline.ps1` for PowerShell) are keystroke-cheap (one small file read, no `git`/`python`) and refuse a symlinked flag. The hook also drops a git-ignored `.session-trail.md` in the store (cwd + files touched) so a *forgotten* save still leaves a same-machine trail. Opt the whole thing out with `OKFMEM_NO_STATUS=1`.
 
+**Failed-save piece (optional):** `okfmem statusline` prints `okfmem ⚠ N failed saves` while N failed saves wait for a retry, and nothing otherwise, so add it to your own status line command. `okfmem init --wire-save-failures` does it for Claude Code: it asks `[y/N]`, keeps your existing `statusLine` command and runs it first (`okfmem statusline --wrap '<your command>'`), and prints the manual command when non-interactive.
+
 ### 2. Initialization & Wiring (`okfmem init`)
 Scans your system for supported harnesses (Claude Code, Antigravity) and writes a managed `<!-- MEMORY-POINTER v1 -->` block into their global prompts so the AI knows where to find the memory. (The `install.sh` script runs this automatically — but only for the repo it runs in, so **run `okfmem init` once inside each new repo** you want project memory for; see [Per-repo setup](#per-repo-setup-okfmem-init).)
 

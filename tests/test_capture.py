@@ -775,6 +775,42 @@ def test_a_retried_failed_job_ends_the_reminder(cap):
     assert mc.failed_notices(str(cap.store)) == []
 
 
+def test_statusline_prints_nothing_when_no_save_failed(cap, capsys):
+    path = cap.transcript([user("decided X", cap.repo)])
+    cap.job(path, focus="X")
+    assert mc.main(["--statusline", "--store", str(cap.store)]) == 0
+    assert capsys.readouterr().out.strip() == ""
+
+
+def test_statusline_counts_failed_focus_jobs_only_and_does_not_announce_them(cap, capsys):
+    path = cap.transcript([user("decided X", cap.repo)])
+    for _ in range(3):
+        _fail(cap, cap.job(path, focus="X")[1])
+    _fail(cap, cap.job(path)[1])
+    assert mc.main(["--statusline", "--store", str(cap.store)]) == 0
+    assert capsys.readouterr().out.strip() == "okfmem ⚠ 3 failed saves"
+    assert all(not j.get("announced") for j in cap.jobs())
+
+
+def test_statusline_goes_quiet_once_the_failed_save_is_retried(cap, capsys):
+    path = cap.transcript([user("decided X", cap.repo)])
+    job, jpath = cap.job(path, focus="X")
+    _fail(cap, jpath)
+    assert mc.main(["--retry", job["request_id"], "--store", str(cap.store)]) == 0
+    capsys.readouterr()
+    assert mc.main(["--statusline", "--store", str(cap.store)]) == 0
+    assert capsys.readouterr().out.strip() == ""
+
+
+def test_statusline_wrap_runs_the_users_command_then_appends_the_piece(cap, capsys, monkeypatch):
+    path = cap.transcript([user("decided X", cap.repo)])
+    _fail(cap, cap.job(path, focus="X")[1])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("payload"))
+    wrap = f'"{sys.executable}" -c "import sys; print(\'mine:\' + sys.stdin.read())"'
+    assert mc.main(["--statusline", "--wrap", wrap, "--store", str(cap.store)]) == 0
+    assert capsys.readouterr().out.strip() == "mine:payload okfmem ⚠ 1 failed save"
+
+
 def _run_pull(cap, monkeypatch, payload, *extra):
     import memory_pull
 
