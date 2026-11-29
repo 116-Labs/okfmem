@@ -738,7 +738,7 @@ def test_job_and_status_show_cost_and_a_retry_keeps_it_with_a_new_allowance(cap,
     rid = cap.jobs()[0]["request_id"]
     assert mc.main(["--job", rid, "--store", str(cap.store)]) == 0
     assert json.loads(capsys.readouterr().out)["cost_usd"] == 0.495
-    assert f"capture     {rid}: cost_usd 0.495000" in mc.status_lines(str(cap.store))
+    assert f"capture     spent $0.49 over 1 job(s); last {rid}: $0.49" in mc.status_lines(str(cap.store))
     assert mc.main(["--retry", rid, "--store", str(cap.store)]) == 0
     mc.run_worker(str(cap.store))
     [job] = cap.jobs()
@@ -1232,10 +1232,30 @@ def test_status_lines_show_per_project_counts_and_latest_outcome(cap, capsys):
     cap.job(path)
     assert mc.acquire_lock(str(cap.store)) is not None
     lines = mc.status_lines(str(cap.store))
-    assert len(lines) == 1 + len(cap.jobs())
+    assert len(lines) == 2
     assert lines[0].startswith("capture   proj: queued 1, failed 0; last skipped")
     mi.cmd_status(str(cap.store))
     assert "capture   proj: queued 1, failed 0; last skipped" in capsys.readouterr().out
+
+
+def test_status_prints_one_spend_line_for_a_project_with_fifty_jobs(cap):
+    _, jpath = cap.job(cap.transcript([user("decided X", cap.repo)]))
+    seed = json.loads(Path(jpath).read_text())
+    for i in range(50):
+        rid = f"job-{i:02d}"
+        data = {**seed, "request_id": rid, "status": "skipped", "cost_usd": 0.25,
+                "updated": f"2026-01-01T00:00:{i:02d}+00:00"}
+        Path(jpath).with_name(f"{rid}.json").write_text(json.dumps(data))
+    Path(jpath).unlink()
+    lines = mc.status_lines(str(cap.store))
+    assert [line for line in lines if "$0.25" in line or "cost_usd" in line] == [
+        "capture     spent $12.50 over 50 job(s); last job-49: $0.25"]
+    assert len(lines) == 2
+
+
+def test_status_spend_line_names_no_latest_job_while_none_has_finished(cap):
+    cap.job(cap.transcript([user("decided X", cap.repo)]))
+    assert mc.status_lines(str(cap.store))[1] == "capture     spent $0.00 over 1 job(s)"
 
 
 def test_catch_up_queues_idle_uncaptured_sessions_once(cap):

@@ -1950,7 +1950,7 @@ def _worker_alive(store):
 
 
 def status_lines(store):
-    """`okfmem status` lines: per-project counts and latest outcome, then each job's cost."""
+    """`okfmem status` lines: per project, counts with the latest outcome and one spend line."""
     jobs = [job for _, job in iter_jobs(store)]
     if not jobs:
         return ["capture   never run"]
@@ -1975,8 +1975,9 @@ def status_lines(store):
                f"runs up to ${run_budget:.2f} of it)" if queued and not worker_alive else ""
         retry = f" (`{retry_failed_hint(store, project)}`)" if failed else ""
         lines.append(f"capture   {project}: queued {queued}{idle}, failed {failed}{retry}; {tail}")
-        lines += [f"capture     {j['request_id']}: cost_usd {float(j.get('cost_usd') or 0):.6f}"
-                  for j in sorted(group, key=lambda j: j["request_id"])]
+        total = sum(float(j.get("cost_usd") or 0) for j in group)
+        latest = f"; last {last['request_id']}: ${float(last.get('cost_usd') or 0):.2f}" if last else ""
+        lines.append(f"capture     spent ${total:.2f} over {len(group)} job(s){latest}")
     ahead = _ahead_of_upstream(store) if any(j.get("saves") for j in jobs) else 0
     if ahead:
         lines.append(f"capture   unpushed: {ahead} commit(s); `okfmem sync` pushes them")
