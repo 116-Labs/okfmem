@@ -1841,6 +1841,40 @@ def failed_notices(store):
     return lines
 
 
+def statusline_piece(store):
+    """`okfmem ⚠ N failed saves` while failed focus jobs wait for a retry, else "".
+
+    Read-only (never stamps `announced`) and fail-open: a status line must not break."""
+    try:
+        n = sum(1 for _, job in iter_jobs(store)
+                if job.get("status") == "failed" and job.get("focus"))
+    except Exception:
+        return ""
+    return f"okfmem ⚠ {n} failed save{'s' if n != 1 else ''}" if n else ""
+
+
+def statusline(args, store):
+    """Print the piece; `--wrap CMD` first runs the user's own status line command on the
+    same stdin payload and appends the piece, so a wired line composes with theirs."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    own = ""
+    if args.wrap:
+        try:
+            payload = sys.stdin.read()
+        except (OSError, ValueError):
+            payload = ""
+        try:
+            own = subprocess.run(args.wrap, shell=True, input=payload, capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace",
+                                 timeout=10).stdout.rstrip("\n")
+        except (OSError, subprocess.SubprocessError):
+            own = ""
+    piece = statusline_piece(store)
+    print(f"{own} {piece}" if own and piece else own or piece)
+    return 0
+
+
 def requeue(store, path, job):
     for key in ("error", "cursor", "outcome", "announced", "dropped", "apply_attempts"):
         job.pop(key, None)
@@ -2069,6 +2103,9 @@ def _parser():
     ap.add_argument("--upto", type=int, help="--record: byte offset the foreground save covered")
     ap.add_argument("--outcome", choices=("saved", "skipped"), default="saved",
                     help="--record: what the foreground save did (default: saved)")
+    mode.add_argument("--statusline", action="store_true",
+                      help="print `okfmem ⚠ N failed saves` for a status line; nothing when all is well")
+    ap.add_argument("--wrap", metavar="CMD", help="--statusline: your own status line command, run first")
     ap.add_argument("--store")
     return ap
 
@@ -2083,6 +2120,9 @@ def main(argv=None):
         except Exception as e:  # detached: the log is the only place a crash shows
             log(store, f"worker crashed: {type(e).__name__}: {e}")
             return 1
+    if "--statusline" in argv:
+        args = _parser().parse_args(argv)
+        return statusline(args, resolve_store(args.store))
     # Triggers only: the worker runs with OKFMEM_INTERNAL=1 and must still run.
     if os.environ.get("OKFMEM_INTERNAL") == "1":
         return 0
