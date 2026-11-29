@@ -762,7 +762,65 @@ def test_a_failed_focus_job_is_announced_once_naming_project_time_reason_and_ret
     [line] = mc.failed_notices(str(cap.store))
     assert "proj" in line and job["created"] in line and "job budget exhausted" in line
     assert f"okfmem capture --retry {rid}" in line
+    [reminder] = mc.failed_notices(str(cap.store))
+    assert "1 failed save " in reminder and "okfmem capture --retry-failed" in reminder
+
+
+def test_a_retried_failed_job_ends_the_reminder(cap):
+    path = cap.transcript([user("decided X", cap.repo)])
+    job, jpath = cap.job(path, focus="X")
+    _fail(cap, jpath)
+    mc.failed_notices(str(cap.store))
+    assert mc.main(["--retry", job["request_id"], "--store", str(cap.store)]) == 0
     assert mc.failed_notices(str(cap.store)) == []
+
+
+def _run_pull(cap, monkeypatch, payload, *extra):
+    import memory_pull
+
+    monkeypatch.setattr(sys, "argv", ["okfmem-pull", *extra, "--store", str(cap.store)])
+    monkeypatch.setattr(memory_pull, "_read_stdin_session_payload", lambda: payload)
+    with pytest.raises(SystemExit):
+        memory_pull.main()
+
+
+def test_pull_as_the_session_start_hook_prints_json_with_a_user_visible_system_message(
+        cap, capsys, monkeypatch):
+    path = cap.transcript([user("decided X", cap.repo)])
+    rid = _fail(cap, cap.job(path, focus="X")[1])
+    _run_pull(cap, monkeypatch, {"hook_event_name": "SessionStart"})
+    doc = json.loads(capsys.readouterr().out)
+    assert "proj" in doc["systemMessage"] and f"okfmem capture --retry {rid}" in doc["systemMessage"]
+    context = doc["hookSpecificOutput"]
+    assert context["hookEventName"] == "SessionStart"
+    assert doc["systemMessage"] in context["additionalContext"]
+    assert "okfmem pull:" in context["additionalContext"]
+    assert "okfmem pull:" not in doc["systemMessage"]
+
+
+def test_pull_as_the_session_start_hook_puts_other_lines_in_additional_context_only(
+        cap, capsys, monkeypatch):
+    import memory_inbox
+    import memory_pull
+
+    monkeypatch.setattr(memory_pull, "unlinked_repo_notice", lambda store: "unlinked notice")
+    pending = memory_inbox.DEFAULT_THRESHOLD + 1
+    monkeypatch.setattr(memory_inbox, "count_pending", lambda store: pending)
+    _run_pull(cap, monkeypatch, {"hook_event_name": "SessionStart"})
+    doc = json.loads(capsys.readouterr().out)
+    context = doc["hookSpecificOutput"]["additionalContext"]
+    assert "okfmem pull:" in context and "unlinked notice" in context
+    assert memory_inbox.nudge_line(pending) in context
+    assert "systemMessage" not in doc
+
+
+def test_pull_run_by_hand_keeps_plain_failed_save_lines(cap, capsys, monkeypatch):
+    path = cap.transcript([user("decided X", cap.repo)])
+    rid = _fail(cap, cap.job(path, focus="X")[1])
+    _run_pull(cap, monkeypatch, {}, "--quiet")
+    out = capsys.readouterr().out
+    assert "okfmem: your save of proj" in out and f"--retry {rid}" in out
+    assert "systemMessage" not in out and "hookSpecificOutput" not in out
 
 
 def test_many_failed_saves_are_capped_with_a_tally(cap):

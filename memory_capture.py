@@ -1725,9 +1725,14 @@ RUNNERS = {"claude": run_claude}
 
 
 def failed_notices(store):
-    """Announce each failed focus job once: the lines to print, at most MAX_NOTICES plus a tally."""
-    fresh = [(path, job) for path, job in iter_jobs(store)
-             if job.get("status") == "failed" and job.get("focus") and not job.get("announced")]
+    """Announce each failed focus job once: the lines to print, at most MAX_NOTICES plus a tally.
+
+    Jobs announced earlier but not retried keep a one-line reminder, because the
+    announcement may have reached only the model (#260)."""
+    failed = [(path, job) for path, job in iter_jobs(store)
+              if job.get("status") == "failed" and job.get("focus")]
+    fresh = [(path, job) for path, job in failed if not job.get("announced")]
+    reminded = len(failed) - len(fresh)
     fresh.sort(key=lambda pair: str(pair[1].get("updated") or ""))
     lines = []
     for path, job in fresh:
@@ -1743,6 +1748,9 @@ def failed_notices(store):
     if len(fresh) > len(lines):
         lines.append(f"okfmem: {len(fresh) - len(lines)} more failed saves; "
                      "run `okfmem capture --retry-failed`")
+    if reminded:
+        lines.append(f"okfmem: {reminded} failed save{'s' if reminded != 1 else ''} — "
+                     "`okfmem capture --retry-failed`")
     return lines
 
 

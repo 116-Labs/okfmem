@@ -47,7 +47,9 @@ attached in its registry.json `stores` list (#139) is pulled the same way
 afterwards, each on its own: one failing store never stops the others.
 """
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -628,6 +630,22 @@ def check_inbox_nudge(store, quiet=False):
         pass
 
 
+def emit_output(lines, failed_lines, hook_mode):
+    """Print pull's lines: plain by hand, hook JSON under SessionStart. Claude Code shows the
+    user only `systemMessage`; `additionalContext` goes to the model (#260)."""
+    if not hook_mode:
+        for line in lines:
+            print(line)
+        return
+    if not lines:
+        return
+    doc = {"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                  "additionalContext": "\n".join(lines)}}
+    if failed_lines:
+        doc["systemMessage"] = "\n".join(failed_lines)
+    print(json.dumps(doc))
+
+
 def main():
     # A capture worker's `claude -p` child loads the user's hooks (#184).
     if os.environ.get("OKFMEM_INTERNAL") == "1":
@@ -647,32 +665,46 @@ def main():
                     help="fetch only: do not recompile views/ after new commits")
     args = ap.parse_args()
 
+    payload = _read_stdin_session_payload()
+    hook_mode = payload.get("hook_event_name") == "SessionStart"
+    out, failed_lines = [], []
+
+    def say(line, failed=False):
+        out.append(line)
+        if failed:
+            failed_lines.append(line)
+
     res = pull_store(args.store, token=ms.store_token())
     if not args.quiet or res.get("auth_failed"):
-        print(f"okfmem pull: {res['reason']}")
+        say(f"okfmem pull: {res['reason']}")
     attached = pull_attached(args.store)
     for a, r in attached:
         if not args.quiet or r.get("auth_failed") or r.get("token_clash"):
-            print(f"okfmem pull [{a['name']}]: {r['reason']}")
+            say(f"okfmem pull [{a['name']}]: {r['reason']}")
 
     if not args.no_views:
         refresh_pulled_views(args.store, res, attached)
 
     notice = unlinked_repo_notice(args.store)
     if notice:
-        print(notice)
+        say(notice)
 
     for line in failed_save_notices(args.store):
-        print(line)
+        say(line, failed=True)
 
-    check_inbox_nudge(args.store, quiet=args.quiet)
+    nudge = io.StringIO()
+    with contextlib.redirect_stdout(nudge):
+        check_inbox_nudge(args.store, quiet=args.quiet)
+    for line in nudge.getvalue().splitlines():
+        say(line)
+
+    emit_output(out, failed_lines, hook_mode)
 
     try:
         prune_sessions(args.store, max_age_days=7)
     except Exception:
         pass
 
-    payload = _read_stdin_session_payload()
     session_id = args.session or payload.get("session_id")
     hook_cwd = payload.get("cwd")
     if session_id:
