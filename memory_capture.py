@@ -1862,15 +1862,20 @@ def retry_jobs(args, store):
         picked = [(p, j) for p, j in jobs if j.get("status") == "failed"
                   and (not args.project or j.get("project") == args.project)]
         picked.sort(key=lambda pair: not pair[1].get("focus"))
+    # Read before `requeue` stamps the picked jobs: only an earlier batch keeps its allowance.
+    waiting = any(j.get("retry") and j.get("status") in PENDING for _, j in jobs)
     for path, job in picked:
         requeue(store, path, job)
     if picked:
         cfg = load_config(store)
         worst = sum(job_budget(cfg, job) * 1.5 for _, job in picked)
         capped = min(worst, cfg["retry_budget_usd"])
-        _set_retry_left(store, capped + (retry_left(store, cfg) if os.path.exists(_allowance_path(store)) else 0.0))
+        carried = retry_left(store, cfg) if waiting and os.path.exists(_allowance_path(store)) else 0.0
+        _set_retry_left(store, capped + carried)
+        total = (f"; workers may spend up to ${capped + carried:.2f}, counting ${carried:.2f} "
+                 "left for earlier retried jobs" if carried else "")
         print(f"okfmem capture: {len(picked)} job(s) requeued; worst case ${worst:.2f}, "
-              f"capped at ${capped:.2f} (retry_budget_usd)", file=sys.stderr)
+              f"capped at ${capped:.2f} (retry_budget_usd){total}", file=sys.stderr)
         _spawn_or_log(store)
     print(json.dumps({"status": "requeued", "request_ids": [j["request_id"] for _, j in picked]}))
     return 0
