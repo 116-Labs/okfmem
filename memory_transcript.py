@@ -376,17 +376,34 @@ def ledger_put(store, key, **fields):
     return fields
 
 
+def _ledger_key(harness, identity):
+    return f"{harness}:{identity['thread'] or identity['session']}"
+
+
 def uncaptured(store, harness, roots, older_than_s):
     data = _load_ledger(store); floor = data.get("catchup_floor", "")
     try: floor_ts = datetime.fromisoformat(floor).timestamp()
     except ValueError: floor_ts = 0
-    found = []
+    by_stem, eligible = {}, {}
     for root in roots:
         for path in Path(root).rglob("*.jsonl"):
             stat = path.stat()
+            by_stem.setdefault(path.stem, []).append((stat.st_size, str(path)))
             if time.time() - stat.st_mtime < older_than_s or stat.st_mtime < floor_ts: continue
             identity = transcript_identity(harness, path)
-            key = f"{harness}:{identity['thread'] or identity['session']}"
-            entry = ledger_get(store, key) or {}
-            if stat.st_size > entry.get("offset", 0): found.append((stat.st_mtime, key, str(path), identity))
+            key = _ledger_key(harness, identity)
+            eligible.setdefault(key, []).append((stat.st_size, stat.st_mtime, str(path), identity))
+    found = []
+    for key, candidates in eligible.items():
+        chosen = max(candidates, key=lambda c: c[:3])
+        by_path = {c[2]: c for c in candidates}
+        # `<session>.jsonl` stands for its key even when it is not eligible itself (#262).
+        for _, path in sorted(by_stem.get(str(chosen[3]["session"]), []), reverse=True):
+            if path in by_path or _ledger_key(harness, transcript_identity(harness, path)) == key:
+                chosen = by_path.get(path)
+                break
+        if chosen is None: continue
+        size, mtime, path, identity = chosen
+        entry = ledger_get(store, key) or {}
+        if size > entry.get("offset", 0): found.append((mtime, key, path, identity))
     for _, key, path, identity in sorted(found, reverse=True): yield key, path, identity

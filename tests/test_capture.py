@@ -1095,6 +1095,193 @@ def test_catch_up_resolves_project_from_cwd_after_claude_metadata(cap):
     assert "no project resolves" not in capture_log.read_text(encoding="utf-8")
 
 
+def _idle(path, age=mc.CATCHUP_IDLE_S + 60):
+    old = time.time() - age
+    os.utime(path, (old, old))
+
+
+def _open_floor(cap):
+    ledger = cap.store / ".okfmem" / "capture" / "ledger.json"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({"catchup_floor": "1970-01-01T00:00:00+00:00", "entries": {}}))
+
+
+def _sweep(cap):
+    """Run one sweep; return the log lines it added."""
+    log = cap.store / ".okfmem" / "capture" / "capture.log"
+    before = len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+    assert mc.main(["--catch-up", "--store", str(cap.store)]) == 0
+    return log.read_text(encoding="utf-8").splitlines()[before:] if log.exists() else []
+
+
+def _record(cap, key="claude-code:s1"):
+    return mc._unresolvable_entries(str(cap.store))[key]
+
+
+def _count_resolves(monkeypatch):
+    resolved = []
+    real = mc.resolve_identity
+
+    def counting(*args, **kwargs):
+        resolved.append(kwargs.get("transcript"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(mc, "resolve_identity", counting)
+    return resolved
+
+
+def test_catch_up_retries_an_unresolvable_transcript_only_after_it_grows(cap, monkeypatch):
+    gone = cap.tmp / "deleted-worktree"
+    path = cap.transcript([user("decided X", gone)])
+    _idle(path)
+    _open_floor(cap)
+    resolved = _count_resolves(monkeypatch)
+
+    [line] = _sweep(cap)
+    assert "catch-up: claude-code:s1 not queued: no project resolves" in line
+    assert _record(cap)["size"] == path.stat().st_size
+    assert _record(cap)["cwd"] == str(gone) and _record(cap)["transcript"] == str(path)
+
+    _idle(path, mc.CATCHUP_IDLE_S + 30)  # a touch adds nothing to capture
+    [line] = _sweep(cap)
+    assert line.endswith("catch-up: 1 unresolvable skipped")
+    assert len(resolved) == 1
+
+    path.write_bytes(path.read_bytes() * 2)
+    _idle(path)
+    [line] = _sweep(cap)
+    assert line.endswith("catch-up: 1 unresolvable skipped")
+    assert len(resolved) == 2 and _record(cap)["size"] == path.stat().st_size
+    assert cap.jobs() == []
+
+
+def test_catch_up_retries_a_recorded_key_after_registry_changes_and_forgets_it(cap, monkeypatch):
+    path = cap.transcript([user("decided X", cap.repo)])
+    _idle(path)
+    _open_floor(cap)
+    registry = cap.store / "registry.json"
+    registry.write_text("{}", encoding="utf-8")
+    os.utime(registry, (0, 0))
+    with monkeypatch.context() as patch:
+        patch.setattr(mc, "_project_for", lambda _store, _cwd: None)
+        _sweep(cap)
+        _sweep(cap)
+    assert cap.jobs() == []
+
+    later = time.time() + 5
+    os.utime(registry, (later, later))
+    _sweep(cap)
+
+    assert [job["ledger_key"] for job in cap.jobs()] == ["claude-code:s1"]
+    assert mc._unresolvable_entries(str(cap.store)) == {}
+
+
+def test_catch_up_upgrades_a_record_without_a_size_and_does_not_log_it_again(cap):
+    path = cap.transcript([user("decided X", cap.tmp / "gone")])
+    _idle(path)
+    _open_floor(cap)
+    mc._write_unresolvable(str(cap.store), {"claude-code:s1": {"project": "unknown", "updated": "x"}})
+
+    [line] = _sweep(cap)
+
+    assert line.endswith("catch-up: 1 unresolvable skipped")
+    assert _record(cap)["size"] == path.stat().st_size
+
+
+@pytest.mark.parametrize("main_is_larger", [True, False])
+def test_catch_up_attempts_one_session_with_two_files_once_on_the_main_file(
+    cap, monkeypatch, main_is_larger
+):
+    gone = cap.tmp / "gone"
+    long, short = [user("x" * 500, gone)], [user("x", gone)]
+    main = cap.transcript(long if main_is_larger else short)
+    other = cap.transcript(short if main_is_larger else long, name="agent-1")
+    _idle(main, mc.CATCHUP_IDLE_S + 90)
+    _idle(other)
+    _open_floor(cap)
+    resolved = _count_resolves(monkeypatch)
+
+    assert len(_sweep(cap)) == 1
+    assert resolved == [str(main)]
+
+
+def test_uncaptured_without_a_main_file_yields_the_largest(cap):
+    small = cap.transcript([user("x", cap.repo)], name="agent-1")
+    large = cap.transcript([user("x" * 500, cap.repo)], name="agent-2")
+    _idle(large, mc.CATCHUP_IDLE_S + 90)
+    _idle(small)
+    _open_floor(cap)
+
+    found = mt.uncaptured(str(cap.store), "claude-code", [cap.sessions], mc.CATCHUP_IDLE_S)
+
+    assert [path for _, path, _ in found] == [str(large)]
+
+
+def test_uncaptured_skips_a_session_whose_main_file_is_still_active(cap):
+    cap.transcript([user("x", cap.repo)])
+    _idle(cap.transcript([user("x" * 500, cap.repo)], name="agent-1"))
+    _open_floor(cap)
+
+    assert list(mt.uncaptured(str(cap.store), "claude-code", [cap.sessions], mc.CATCHUP_IDLE_S)) == []
+
+
+def test_status_counts_a_recorded_session_once_and_its_dismiss_command_settles_it(cap):
+    path = cap.transcript([user("decided X", cap.tmp / "gone")])
+    _idle(path)
+    _open_floor(cap)
+    assert "backlog 1" in mc.hook_status_lines(str(cap.store))[0]
+    _sweep(cap)
+
+    first, summary, hint = mc.hook_status_lines(str(cap.store))
+
+    assert "backlog 0" in first and summary == "capture skipped unresolved: unknown 1"
+    command = hint.split("`")[1]
+    assert f"--upto {path.stat().st_size} --outcome skipped" in command
+    # Default store, so the command names none; tmp paths here hold no spaces to unquote.
+    argv = command.replace('"', "").split()
+    assert argv[:2] == ["okfmem", "capture"] and mc.main(argv[2:]) == 0
+    assert len(mc.hook_status_lines(str(cap.store))) == 1
+
+
+def test_status_keeps_listing_a_recorded_transcript_that_moved(cap):
+    path = cap.transcript([user("decided X", cap.tmp / "gone")])
+    _idle(path)
+    _open_floor(cap)
+    _sweep(cap)
+    moved = cap.sessions.parent / "-moved" / path.name
+    moved.parent.mkdir()
+    path.rename(moved)
+
+    _, summary, hint = mc.hook_status_lines(str(cap.store))
+
+    assert summary == "capture skipped unresolved: unknown 1"
+    assert moved.parent.name in hint
+
+
+def test_status_hints_okfmem_init_for_a_recorded_folder_that_exists(cap, monkeypatch):
+    _idle(cap.transcript([user("decided X", cap.repo)]))
+    _open_floor(cap)
+    monkeypatch.setattr(mc, "_project_for", lambda _store, _cwd: None)
+    _sweep(cap)
+
+    hint = mc.hook_status_lines(str(cap.store))[-1]
+
+    assert "run `okfmem init` in" in hint and cap.repo.name in hint
+
+
+def test_status_offers_dismissal_for_a_recorded_folder_outside_git(cap, monkeypatch):
+    plain = cap.tmp / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(cap.tmp))
+    _idle(cap.transcript([user("decided X", plain)]))
+    _open_floor(cap)
+    _sweep(cap)
+
+    hint = mc.hook_status_lines(str(cap.store))[-1]
+
+    assert "okfmem init" not in hint and "--outcome skipped" in hint
+
+
 def test_job_left_running_by_a_dead_worker_counts_as_an_attempt(cap):
     path = cap.transcript([user("decided X", cap.repo)])
     job, job_path = cap.job(path, focus="X")
