@@ -1064,7 +1064,7 @@ def _capture_call(store, cfg, job, opener, turns, chunk, budget):
             need = _estimate_usd(cfg, model, "capture.md", text, CAPTURE_SCHEMA)
             if need is None:
                 break
-            left = budget.job_left + _headroom(cfg, job)
+            left = min(budget.job_left + _headroom(cfg, job), cfg["run_budget_usd"] - budget.spent)
             if need <= left:
                 if need > budget.run_left:
                     raise RunBudgetReached()
@@ -1073,7 +1073,8 @@ def _capture_call(store, cfg, job, opener, turns, chunk, budget):
             if smaller is None:
                 raise JobBudgetExhausted(
                     f"budget limitation: the smallest capture input needs about ${need:.2f} with its "
-                    f"output reserve, ${left:.2f} left under max_budget_usd ${cfg['max_budget_usd']:.2f}")
+                    f"output reserve, ${left:.2f} left under max_budget_usd ${cfg['max_budget_usd']:.2f} "
+                    f"and run_budget_usd ${cfg['run_budget_usd']:.2f}")
             text, candidates = build(*smaller)
     by_run = budget.run_left < budget.job_left
     try:
