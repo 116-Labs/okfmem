@@ -924,13 +924,13 @@ def test_worker_runs_a_requeued_focus_job_before_an_older_automatic_job(cap, cap
     assert "zebra-focus" in cap.calls()[0]["stdin"]
 
 
-def _focus_jobs_costing_ninety_cents(cap, fail=False):
-    for n in range(4):
+def _focus_jobs_costing_ninety_cents(cap, fail=False, count=4, failing=()):
+    for n in range(count):
         path = cap.transcript([user("decided X", cap.repo, sid=f"s{n}")], sid=f"s{n}")
         _, jpath = cap.job(path, focus=f"focus-{n}")
-        if fail:
+        if fail or n in failing:
             _fail(cap, jpath)
-    cap.respond([{"reply": reply(page(slug=f"note-{n}")), "cost": 0.9} for n in range(4)])
+    cap.respond([{"reply": reply(page(slug=f"note-{n}")), "cost": 0.9} for n in range(count)])
 
 
 def test_retry_failed_batch_above_the_run_budget_finishes_without_another_trigger(cap, capsys):
@@ -948,6 +948,24 @@ def test_retry_budget_caps_a_requeued_batch_and_leaves_the_rest_queued(cap):
     assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
     mc.run_worker(str(cap.store))
     assert sorted(j["status"] for j in cap.jobs()) == ["captured", "captured", "queued", "queued"]
+
+
+def test_retry_budget_holds_across_worker_runs(cap):
+    _focus_jobs_costing_ninety_cents(cap, fail=True)
+    cap.config(retry_budget_usd=1.5)
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    mc.run_worker(str(cap.store))
+    mc.run_worker(str(cap.store))
+    assert sorted(j["status"] for j in cap.jobs()) == ["captured", "captured", "queued", "queued"]
+
+
+def test_retried_jobs_finish_next_to_ordinary_jobs_that_stop_at_the_run_budget(cap):
+    _focus_jobs_costing_ninety_cents(cap, count=7, failing={4, 5, 6})
+    assert mc.main(["--retry-failed", "--store", str(cap.store)]) == 0
+    mc.run_worker(str(cap.store))
+    by_focus = {j["focus"]: j["status"] for j in cap.jobs()}
+    assert all(by_focus[f"focus-{n}"] == "captured" for n in (4, 5, 6))
+    assert sorted(by_focus[f"focus-{n}"] for n in range(4)) == ["captured"] * 3 + ["queued"]
 
 
 def test_jobs_not_requeued_stay_under_the_run_budget(cap):

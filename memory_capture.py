@@ -308,6 +308,26 @@ def _write_json(path, data):
     os.replace(tmp, path)
 
 
+def _allowance_path(store):
+    return os.path.join(capture_dir(store), "retry-allowance.json")
+
+
+def retry_left(store, cfg):
+    """Retry spend still allowed across workers; a worker starting with no record gets the full cap (#261)."""
+    try:
+        with open(_allowance_path(store), encoding="utf-8") as f:
+            return max(0.0, float(json.load(f)["left"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return float(cfg["retry_budget_usd"])
+
+
+def _set_retry_left(store, left):
+    try:
+        _write_json(_allowance_path(store), {"left": max(0.0, left)})
+    except OSError as e:
+        log(store, f"retry allowance not saved: {e}")
+
+
 def load_config(store):
     cfg = dict(DEFAULTS)
     path = os.path.join(capture_dir(store), "config.json")
@@ -888,7 +908,6 @@ def run_worker(store):
 
 def drain(store, cfg, owner, seen, spent):
     """`spent` maps "run"/"retry" to this worker's spend; jobs `requeue` stamped draw on the retry allowance (#261)."""
-    limits = {"run": cfg["run_budget_usd"], "retry": cfg["retry_budget_usd"]}
     reached = set()
     for _, job in iter_jobs(store):
         if job.get("status") == "captured" and heartbeat(store, owner):
@@ -916,7 +935,8 @@ def drain(store, cfg, owner, seen, spent):
             seen.add(rid)
             continue
         pool = "retry" if job.get("retry") else "run"
-        if spent[pool] >= limits[pool] - MIN_CALL_USD:
+        limit = cfg["run_budget_usd"] if pool == "run" else spent[pool] + retry_left(store, cfg)
+        if spent[pool] >= limit - MIN_CALL_USD:
             if pool not in reached:
                 reached.add(pool)
                 log(store, f"worker: {pool} budget reached, remaining {pool} jobs stay queued")
@@ -926,7 +946,10 @@ def drain(store, cfg, owner, seen, spent):
             log(store, "worker: lost the lock, stopping")
             break
         seen.add(rid)
-        spent[pool] += process_job(store, cfg, owner, path, job, limits[pool] - spent[pool])
+        cost = process_job(store, cfg, owner, path, job, limit - spent[pool], pool)
+        spent[pool] += cost
+        if pool == "retry":
+            _set_retry_left(store, retry_left(store, cfg) - cost)
         if job.get("status") == "captured":
             apply_result(store, job)
         if job.get("status") == "captured":
@@ -958,7 +981,7 @@ def _grant(job, budget, amount):
     budget.grant(amount)
 
 
-def process_job(store, cfg, owner, path, job, run_left):
+def process_job(store, cfg, owner, path, job, run_left, pool="run"):
     if job.get("status") == "running":
         # Only a worker that died mid-job leaves this; count it so a crash cannot loop forever.
         job["attempts"] = int(job.get("attempts") or 0) + 1
@@ -976,7 +999,7 @@ def process_job(store, cfg, owner, path, job, run_left):
         _run_job(store, cfg, owner, job, budget)
     except RunBudgetReached:
         job["status"] = "queued"
-        log(store, f"{job['request_id']}: run budget reached, stays queued")
+        log(store, f"{job['request_id']}: {pool} budget reached, stays queued")
     except JobBudgetExhausted as e:
         job.update(status="failed", error=str(e))
         log(store, f"{job['request_id']}: failed: {e}")
@@ -1844,8 +1867,10 @@ def retry_jobs(args, store):
     if picked:
         cfg = load_config(store)
         worst = sum(job_budget(cfg, job) * 1.5 for _, job in picked)
+        capped = min(worst, cfg["retry_budget_usd"])
+        _set_retry_left(store, capped + (retry_left(store, cfg) if os.path.exists(_allowance_path(store)) else 0.0))
         print(f"okfmem capture: {len(picked)} job(s) requeued; worst case ${worst:.2f}, "
-              f"capped at ${min(worst, cfg['retry_budget_usd']):.2f} (retry_budget_usd)", file=sys.stderr)
+              f"capped at ${capped:.2f} (retry_budget_usd)", file=sys.stderr)
         _spawn_or_log(store)
     print(json.dumps({"status": "requeued", "request_ids": [j["request_id"] for _, j in picked]}))
     return 0
