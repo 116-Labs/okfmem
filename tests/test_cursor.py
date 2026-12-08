@@ -516,3 +516,34 @@ def test_cursor_uninstall_removes_only_okfmem_hooks(tmp_path, monkeypatch):
     data = json.loads(hooks_file.read_text(encoding="utf-8"))
     assert data["hooks"]["sessionStart"] == [user_entry]
     assert "sessionEnd" not in data["hooks"]
+    assert not (home / ".cursor" / "hooks.json.okfmem-backup").exists()
+
+
+def test_cursor_uninstall_leaves_hooks_json_without_hooks_key_untouched(
+    tmp_path, monkeypatch
+):
+    import memory_cursor
+
+    home, _, store = isolated(tmp_path, monkeypatch)
+    hooks_file = home / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    hooks_file.write_text('{"version": 1}', encoding="utf-8")
+    assert memory_cursor.wire_hooks(str(store), remove=True) == "unchanged"
+    assert hooks_file.read_text(encoding="utf-8") == '{"version": 1}'
+    assert not (home / ".cursor" / "hooks.json.okfmem-backup").exists()
+
+
+def test_cursor_dry_run_uninstall_keeps_backup(tmp_path, monkeypatch):
+    import memory_cursor
+
+    home, _, store = isolated(tmp_path, monkeypatch)
+    memory_cursor.wire_hooks(str(store))
+    hooks_file = home / ".cursor" / "hooks.json"
+    backup = home / ".cursor" / "hooks.json.okfmem-backup"
+    backup.write_text("{}", encoding="utf-8")
+    before = hooks_file.read_text(encoding="utf-8")
+    assert memory_cursor.wire_hooks(str(store), dry_run=True, remove=True) == (
+        "would remove"
+    )
+    assert backup.is_file()
+    assert hooks_file.read_text(encoding="utf-8") == before

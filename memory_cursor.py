@@ -30,6 +30,15 @@ def managed(entry):
     )
 
 
+def _drop_backup(path, dry_run):
+    # Uninstall must leave no okfmem file in ~/.cursor (#293); the backup holds okfmem's commands.
+    if not dry_run:
+        try:
+            os.remove(path + ".okfmem-backup")
+        except OSError:
+            pass
+
+
 def wire_hooks(store, dry_run=False, remove=False):
     path = hooks_path()
     try:
@@ -37,12 +46,16 @@ def wire_hooks(store, dry_run=False, remove=False):
             data = json.load(f)
     except FileNotFoundError:
         if remove:
+            _drop_backup(path, dry_run)
             return "absent"
         data = {}
     except (OSError, ValueError):
         return "invalid/unreadable hooks.json; left untouched"
     if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
         return "invalid hooks.json; left untouched"
+    if remove and "hooks" not in data:
+        _drop_backup(path, dry_run)
+        return "unchanged"
     before = json.dumps(data, sort_keys=True)
     if not remove:
         data.setdefault("version", 1)
@@ -70,12 +83,14 @@ def wire_hooks(store, dry_run=False, remove=False):
         else:
             events.pop(event, None)
     if json.dumps(data, sort_keys=True) == before:
+        if remove:
+            _drop_backup(path, dry_run)
         return "unchanged"
     if not dry_run:
         tmp_path = path + ".okfmem-tmp"
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            if os.path.isfile(path):
+            if not remove and os.path.isfile(path):
                 mi.shutil.copy2(path, path + ".okfmem-backup")
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
@@ -83,6 +98,8 @@ def wire_hooks(store, dry_run=False, remove=False):
             os.replace(tmp_path, path)
         except OSError as exc:
             return f"skipped (unwritable: {exc.strerror or 'permission denied'})"
+        if remove:
+            _drop_backup(path, dry_run)
     return (
         "would remove"
         if remove and dry_run
