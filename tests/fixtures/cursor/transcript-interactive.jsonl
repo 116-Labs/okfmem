@@ -1,0 +1,7 @@
+{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Monday, Dec 7, 2026, 9:35 PM (UTC-8)</timestamp>\n<user_query>\nRun the shell command ls in this folder, then read notes.txt and tell me its first line.\n</user_query>"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"Running `ls`, then reading `notes.txt`."},{"type":"tool_use","name":"Shell","input":{"command":"ls","working_directory":"/Users/you/demo repo","description":"List files in demo repo"}},{"type":"tool_use","name":"Read","input":{"path":"/Users/you/demo repo/notes.txt","limit":5}}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"Folder has `app.py` and `notes.txt`.\n\nFirst line of `notes.txt`: **alpha**"}]}}
+{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Monday, Dec 7, 2026, 9:36 PM (UTC-8)</timestamp>\n<user_query>\nNow edit notes.txt: change the line beta to gamma. Nothing else.\n</user_query>"}]}}
+{"role":"assistant","message":{"content":[{"type":"tool_use","name":"StrReplace","input":{"path":"/Users/you/demo repo/notes.txt","old_string":"beta","new_string":"gamma"}}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"Done. `beta` → `gamma`."}]}}
+{"type":"turn_ended","status":"success"}
