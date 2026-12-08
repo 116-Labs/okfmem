@@ -58,13 +58,14 @@ Set the harness and SESSION_ID from the harness itself, never by guessing a tran
 | Claude Code | `claude-code` | `${CLAUDE_SESSION_ID}` (Claude substitutes it in skills) |
 | Codex | `codex` | `$CODEX_THREAD_ID` (Codex shells export the thread id) |
 | Antigravity | `antigravity` | none |
+| GitHub Copilot CLI | `copilot` | none yet (foreground save) |
 
 Never pass a literal `${CLAUDE_SESSION_ID}` under Codex. Then establish the active-state baseline the fallback needs:
 ```bash
 okfmem state check --store "$STORE_PATH" --project "$PROJECT_NAME" --session "$SESSION_ID"
 ```
-With no SESSION_ID (Antigravity), record the state file's `modified:` timestamp and content hash as the fallback baseline (`--since <modified> --hash <hash>`).
-Claude native links remain supported; Codex and AGY use this store path directly.
+With no SESSION_ID (Antigravity, Copilot), record the state file's `modified:` timestamp and content hash as the fallback baseline (`--since <modified> --hash <hash>`).
+Claude native links remain supported; Codex, AGY and Copilot use this store path directly.
 
 ### Step 2: Triage this session's content
 
