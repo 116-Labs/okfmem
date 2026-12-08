@@ -202,6 +202,15 @@ def copilot_home():
     return os.path.abspath(os.path.expanduser(os.environ.get("COPILOT_HOME") or "~/.copilot"))
 
 
+def cursor_config_dir():
+    # An empty CURSOR_CONFIG_DIR counts as unset; "" would resolve to cwd.
+    return os.path.abspath(os.path.expanduser(os.environ.get("CURSOR_CONFIG_DIR") or "~/.cursor"))
+
+
+def cursor_installed():
+    return bool(shutil.which("cursor-agent"))
+
+
 def codex_instructions():
     override = os.path.join(codex_home(), "AGENTS.override.md")
     return override if os.path.isfile(override) and os.path.getsize(override) else os.path.join(codex_home(), "AGENTS.md")
@@ -1609,7 +1618,7 @@ def skill_dirs():
     # for an app that isn't actually present. Copilot reads ~/.agents/skills
     # too, but only while COPILOT_HOME is unset; otherwise $COPILOT_HOME/skills.
     copilot = shutil.which("copilot")
-    if shutil.which("codex") or copilot:
+    if shutil.which("codex") or copilot or cursor_installed():
         out["codex"] = os.path.join(home, ".agents", "skills")
     if shutil.which("codex"):
         out["codex_legacy"] = os.path.join(codex_home(), "skills")
@@ -3624,7 +3633,7 @@ def cmd_run(
     # --- 2. registry -------------------------------------------------------
     reg, drift = build_registry(store, claude_projects)
     # Non-native harnesses own mappings without a Claude memory link.
-    if harnesses.get("codex") or harnesses.get("antigravity") or harnesses.get("copilot"):
+    if harnesses.get("codex") or harnesses.get("antigravity") or harnesses.get("copilot") or cursor_installed():
         existing = _load_registry(os.path.join(store, "registry.json"))
         for key in ("map", "overrides"):
             # A local root that is gone is drift, as in `build_registry` (#81).
@@ -4189,9 +4198,11 @@ def attached_store_fetch_note(a):
 
 def cmd_status(store, show_all=False, project_filter=None):
     import memory_copilot
+    import memory_cursor
     from memory_codex import status
     print("Codex: " + status(store))
     print("Copilot: " + memory_copilot.status(store))
+    print("Cursor: " + memory_cursor.status(store))
     home = os.path.expanduser("~")
     harnesses = detect_harnesses()
     reg_path = os.path.join(store, "registry.json")

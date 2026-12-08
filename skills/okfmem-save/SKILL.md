@@ -59,13 +59,14 @@ Set the harness and SESSION_ID from the harness itself, never by guessing a tran
 | Codex | `codex` | `$CODEX_THREAD_ID` (Codex shells export the thread id) |
 | Antigravity | `antigravity` | none |
 | GitHub Copilot CLI | `copilot` | none yet (foreground save) |
+| Cursor CLI | `cursor` | none yet (foreground save) |
 
 Never pass a literal `${CLAUDE_SESSION_ID}` under Codex. Then establish the active-state baseline the fallback needs:
 ```bash
 okfmem state check --store "$STORE_PATH" --project "$PROJECT_NAME" --session "$SESSION_ID"
 ```
-With no SESSION_ID (Antigravity, Copilot), record the state file's `modified:` timestamp and content hash as the fallback baseline (`--since <modified> --hash <hash>`).
-Claude native links remain supported; Codex, AGY and Copilot use this store path directly.
+With no SESSION_ID (Antigravity, Copilot, Cursor), record the state file's `modified:` timestamp and content hash as the fallback baseline (`--since <modified> --hash <hash>`).
+Claude native links remain supported; Codex, AGY, Copilot and Cursor use this store path directly.
 
 ### Step 2: Triage this session's content
 
@@ -106,7 +107,7 @@ okfmem capture --now --harness codex --session "$CODEX_THREAD_ID" --cwd "$PWD" \
   --focus "$STORE_PATH/.okfmem/capture/focus-$CODEX_THREAD_ID.md" --trigger manual --store "$STORE_PATH"
 ```
 
-Antigravity and GitHub Copilot CLI have no session id and no runner yet: go straight to the fallback (Step 5) as for exit 3 with unknown identity.
+Antigravity, GitHub Copilot CLI and Cursor CLI have no session id and no runner yet: go straight to the fallback (Step 5) as for exit 3 with unknown identity.
 
 The engine copies the focus text into the job at hand-off, so a later save in the same session cannot change an in-flight request. A focus job is eligible even with one user turn and no tool use: it skips the activity floor and triage.
 

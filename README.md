@@ -189,7 +189,7 @@ The usual objection is "how is this different from just writing markdown files?"
 
 | | Source of truth | Daemon? | Database? | Cross-harness? | Decay / archival? |
 |---|---|---|---|---|---|
-| **okfmem** | plain OKF markdown in git | no (session-end hook) | no | yes (Claude Code, Codex, Copilot CLI, Antigravity) | yes (Ebbinghaus, never deletes) |
+| **okfmem** | plain OKF markdown in git | no (session-end hook) | no | yes (Claude Code, Codex, Copilot CLI, Cursor CLI, Antigravity) | yes (Ebbinghaus, never deletes) |
 | Claude Code native memory | markdown | no | no | no (Claude Code only) | no (grows unbounded) |
 | DB-backed memory frameworks | SQLite / vector (markdown = export) | typically | yes | varies | yes |
 
@@ -271,7 +271,7 @@ It sets your Claude Code `statusLine` to the badge **only when you have none** �
 **Failed-save piece (optional):** `okfmem statusline` prints `okfmem ⚠ N failed saves` while N failed saves wait for a retry, and nothing otherwise, so add it to your own status line command. `okfmem init --wire-save-failures` does it for Claude Code: it asks `[y/N]`, keeps your existing `statusLine` command and runs it first (`okfmem statusline --wrap '<your command>'`), and prints the manual command when non-interactive.
 
 ### 2. Initialization & Wiring (`okfmem init`)
-Scans your system for supported harnesses (Claude Code, Codex, GitHub Copilot CLI, Antigravity) and writes a managed `<!-- MEMORY-POINTER v1 -->` block into their global prompts so the AI knows where to find the memory. (The `install.sh` script runs this automatically — but only for the repo it runs in, so **run `okfmem init` once inside each new repo** you want project memory for; see [Per-repo setup](#per-repo-setup-okfmem-init).)
+Scans your system for supported harnesses (Claude Code, Codex, GitHub Copilot CLI, Cursor CLI, Antigravity) and writes a managed `<!-- MEMORY-POINTER v1 -->` block into their global prompts so the AI knows where to find the memory (Cursor CLI has no global prompt: it gets the skills, and its pointer arrives through the okfmem `sessionStart` hook; see [Cursor CLI integration](#cursor-cli-integration)). (The `install.sh` script runs this automatically — but only for the repo it runs in, so **run `okfmem init` once inside each new repo** you want project memory for; see [Per-repo setup](#per-repo-setup-okfmem-init).)
 
 ### 3. Backfill Metadata (`okfmem backfill`)
 An idempotent tool that stamps required YAML frontmatter (like `importance`, `pinned`, `created`) onto all durable pages. (The `install.sh` script runs this automatically).
@@ -552,5 +552,20 @@ config prompt as the other harnesses; `--dry-run` writes nothing.
 Starting Copilot with `--no-custom-instructions` disables recall, since the
 pointer lives in the instructions file. `okfmem uninstall` removes only the
 managed block and okfmem's skill links; other instructions and skills stay.
+
+### Cursor CLI integration
+
+Cursor CLI (`cursor-agent`) **2026.12.04-3564be9** is the validated release.
+`okfmem init` detects it on PATH behind the same `[y/N]` config prompt as the
+other harnesses; `--dry-run` writes nothing.
+
+- Skills: linked into `~/.agents/skills`.
+- Instructions: Cursor has no global instruction file (`CURSOR_CONFIG_DIR`,
+  default `~/.cursor`, holds no user rules file), so automatic recall needs
+  the okfmem `sessionStart` hook.
+- Status: `okfmem status` prints a `Cursor:` line (skills, instructions,
+  project state, hooks).
+
+`okfmem uninstall` removes only okfmem's skill links; other skills stay.
 
 Gaal renders its skills (`.claude/skills/gaal-*`, `.agents/skills/gaal-*`) from its templates when it dispatches a run, so they are not committed here; `gaal skills render` writes them locally, to read or to run one by hand.
