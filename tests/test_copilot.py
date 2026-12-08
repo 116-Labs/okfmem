@@ -255,3 +255,214 @@ def test_uninstall_keeps_unrelated_link_in_copilot_skills(tmp_path, monkeypatch)
     (dest / "okfmem").symlink_to(other, target_is_directory=True)
     mu.unlink_skills(False, include_codex=True)
     assert (dest / "okfmem").is_symlink()
+
+
+def test_copilot_init_writes_hooks_json_and_preserves_other_hook_files(tmp_path, monkeypatch, capsys):
+    import shlex
+
+    custom = tmp_path / "custom copilot"
+    _, _, store = isolated(tmp_path, monkeypatch, copilot_home=custom)
+    hooks_dir = custom / "hooks"
+    hooks_dir.mkdir(parents=True)
+    other = hooks_dir / "other.json"
+    other_body = '{"version": 1, "hooks": {}}\n'
+    other.write_text(other_body, encoding="utf-8")
+
+    mi.cmd_run(str(store), False, False, assume_yes=True)
+    okfmem_hooks = hooks_dir / "okfmem.json"
+    assert okfmem_hooks.is_file()
+    assert sorted(p.name for p in hooks_dir.iterdir()) == ["okfmem.json", "other.json"]
+    assert other.read_text(encoding="utf-8") == other_body
+
+    data = json.loads(okfmem_hooks.read_text(encoding="utf-8"))
+    assert data["version"] == 1
+    assert set(data["hooks"]) == {"sessionStart", "sessionEnd"}
+    for event in ("sessionStart", "sessionEnd"):
+        [entry] = data["hooks"][event]
+        assert entry["type"] == "command"
+        assert entry["timeoutSec"] == 120
+        bash_argv = shlex.split(entry["bash"])
+        assert "--event" in bash_argv and event in bash_argv
+        assert "--store" in bash_argv and str(store) in bash_argv
+        assert str(store) in entry["powershell"]
+
+    capsys.readouterr()
+    mi.cmd_run(str(store), False, False, assume_yes=True, verbose=True)
+    out = capsys.readouterr().out
+    assert any("Copilot hooks unchanged" in line for line in out.splitlines())
+    assert sorted(p.name for p in hooks_dir.iterdir()) == ["okfmem.json", "other.json"]
+
+
+def test_copilot_hooks_windows_quoting_handles_spaces(tmp_path, monkeypatch):
+    import memory_copilot
+
+    custom = tmp_path / "custom copilot"
+    _, _, _ = isolated(tmp_path, monkeypatch, copilot_home=custom)
+    spaced_store = tmp_path / "store with spaces"
+    spaced_store.mkdir()
+    action = memory_copilot.wire_hooks(str(spaced_store))
+    assert action.startswith("configured")
+    data = json.loads((custom / "hooks" / "okfmem.json").read_text(encoding="utf-8"))
+    entry = data["hooks"]["sessionStart"][0]
+    assert f'"{spaced_store}"' in entry["powershell"]
+
+
+def test_copilot_session_start_injects_session_id_and_failed_save_notice(tmp_path, monkeypatch):
+    import os
+
+    _, repo, store = isolated(tmp_path, monkeypatch)
+    queue_dir = store / ".okfmem" / "capture" / "jobs"
+    queue_dir.mkdir(parents=True)
+    (queue_dir / "req-1.json").write_text(
+        json.dumps(
+            {
+                "request_id": "req-1",
+                "project": repo.name,
+                "created": "2026-12-08T00:00:00Z",
+                "updated": "2026-12-08T00:00:00Z",
+                "status": "failed",
+                "focus": "save this",
+                "error": "job budget exhausted",
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if k != "OKFMEM_INTERNAL"}
+    root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [
+            mi.sys.executable,
+            str(root / "memory_copilot.py"),
+            "--event",
+            "sessionStart",
+            "--store",
+            str(store),
+        ],
+        input=json.dumps({"sessionId": "abc", "cwd": str(repo), "source": "startup"}),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert proc.stderr == ""
+    out = json.loads(proc.stdout)
+    ctx = out["additionalContext"]
+    assert "okfmem: this GitHub Copilot CLI session id is abc" in ctx
+    assert "okfmem capture --retry req-1" in ctx
+
+
+def test_copilot_session_end_runs_consolidate_and_handles_errors_silently(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+    import memory_copilot
+
+    _, repo, store = isolated(tmp_path, monkeypatch)
+    monkeypatch.delenv("OKFMEM_INTERNAL", raising=False)
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append((argv, kw))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(memory_copilot.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        memory_copilot.sys,
+        "argv",
+        ["memory_copilot.py", "--event", "sessionEnd", "--store", str(store)],
+    )
+    monkeypatch.setattr(
+        memory_copilot.sys,
+        "stdin",
+        io.StringIO(json.dumps({"sessionId": "abc", "cwd": str(repo), "reason": "exit"})),
+    )
+    memory_copilot.main()
+    assert len(calls) == 1
+    assert calls[0][0][1].endswith("memory_consolidate.py")
+    assert calls[0][1]["env"]["OKFMEM_NO_STATUS"] == "1"
+
+    for bad_input in ("not json", json.dumps({"cwd": str(tmp_path / "missing")}), "{}"):
+        monkeypatch.setattr(memory_copilot.sys, "stdin", io.StringIO(bad_input))
+        memory_copilot.main()
+
+    def raise_timeout(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 110)
+
+    monkeypatch.setattr(memory_copilot.subprocess, "run", raise_timeout)
+    monkeypatch.setattr(
+        memory_copilot.sys,
+        "stdin",
+        io.StringIO(json.dumps({"sessionId": "abc", "cwd": str(repo), "reason": "exit"})),
+    )
+    memory_copilot.main()
+    captured = capsys.readouterr()
+    assert captured.err == ""
+
+
+def test_copilot_internal_env_makes_both_events_noop(tmp_path, monkeypatch, capsys):
+    import io
+    import memory_copilot
+
+    _, repo, store = isolated(tmp_path, monkeypatch)
+    monkeypatch.setenv("OKFMEM_INTERNAL", "1")
+    called = []
+    monkeypatch.setattr(memory_copilot.subprocess, "run", lambda *a, **kw: called.append(a))
+    for event in ("sessionStart", "sessionEnd"):
+        monkeypatch.setattr(
+            memory_copilot.sys,
+            "argv",
+            ["memory_copilot.py", "--event", event, "--store", str(store)],
+        )
+        monkeypatch.setattr(
+            memory_copilot.sys,
+            "stdin",
+            io.StringIO(json.dumps({"sessionId": "abc", "cwd": str(repo)})),
+        )
+        memory_copilot.main()
+    assert called == []
+    assert capsys.readouterr().out == ""
+
+
+def test_copilot_uninstall_removes_only_pure_okfmem_hooks_json(tmp_path, monkeypatch, capsys):
+    import memory_copilot
+
+    custom = tmp_path / "custom copilot"
+    _, _, store = isolated(tmp_path, monkeypatch, copilot_home=custom)
+    mi.cmd_run(str(store), False, False, assume_yes=True)
+    hooks_file = custom / "hooks" / "okfmem.json"
+    other = custom / "hooks" / "other.json"
+    other.write_text('{"version": 1, "hooks": {}}\n', encoding="utf-8")
+    assert hooks_file.is_file()
+
+    monkeypatch.setattr(mi.shutil, "which", lambda _name: None)
+    monkeypatch.setattr("sys.argv", ["memory_uninstall.py", "--store", str(store)])
+    mu.main()
+    assert not hooks_file.exists()
+    assert other.is_file()
+
+    # Re-create with an extra user handler inside okfmem.json -> uninstall leaves it in place.
+    monkeypatch.setattr(mi.shutil, "which", lambda name: "/bin/copilot" if name == "copilot" else None)
+    mi.cmd_run(str(store), False, False, assume_yes=True)
+    data = json.loads(hooks_file.read_text(encoding="utf-8"))
+    data["hooks"]["sessionStart"].append({"type": "command", "bash": "echo user"})
+    hooks_file.write_text(json.dumps(data), encoding="utf-8")
+
+    capsys.readouterr()
+    monkeypatch.setattr(mi.shutil, "which", lambda _name: None)
+    monkeypatch.setattr("sys.argv", ["memory_uninstall.py", "--store", str(store)])
+    mu.main()
+    out = capsys.readouterr().out
+    assert hooks_file.is_file()
+    assert "Copilot hooks:" in out and "left untouched" in out
+
+
+def test_copilot_status_reports_hooks_configured_or_not(tmp_path, monkeypatch):
+    import memory_copilot
+
+    _, _, store = isolated(tmp_path, monkeypatch)
+    assert "hooks not configured" in memory_copilot.status(str(store))
+    mi.cmd_run(str(store), False, False, assume_yes=True)
+    after = memory_copilot.status(str(store))
+    assert "hooks configured" in after
+    assert "hooks not configured" not in after

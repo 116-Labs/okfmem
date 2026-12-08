@@ -321,6 +321,8 @@ def main():
         remove_pointer(os.path.join(mi.codex_home(), filename), dry_run)
     from memory_codex import wire_hooks
     print("Codex hooks: " + wire_hooks(store, dry_run, remove=True))
+    import memory_copilot
+    print("Copilot hooks: " + memory_copilot.wire_hooks(store, dry_run, remove=True))
     pacts = [(n, remove_pointer(p, dry_run), p) for n, p in harnesses.items() if p]
     # Copilot may be gone already while its instructions file still holds our block.
     copilot_file = os.path.join(mi.copilot_home(), "copilot-instructions.md")

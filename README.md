@@ -546,12 +546,17 @@ config prompt as the other harnesses; `--dry-run` writes nothing.
 - Skills: linked into `~/.agents/skills`. Copilot reads that directory only while
   `COPILOT_HOME` is unset, so with `COPILOT_HOME` set init also links them into
   `$COPILOT_HOME/skills`.
+- Hooks: `$COPILOT_HOME/hooks/okfmem.json` (`sessionStart` runs `okfmem pull` and
+  injects the session id and any failed-save notice via `additionalContext`;
+  `sessionEnd` runs `okfmem consolidate`). Both `copilot` and `copilot -p` load
+  user hooks.
 - Status: `okfmem status` prints a `Copilot:` line (skills, instructions, project
-  state). Lifecycle hooks are not wired yet.
+  state, hooks).
 
-Starting Copilot with `--no-custom-instructions` disables recall, since the
-pointer lives in the instructions file. `okfmem uninstall` removes only the
-managed block and okfmem's skill links; other instructions and skills stay.
+Setting `disableAllHooks` or starting Copilot with `--no-custom-instructions`
+turns recall off. `okfmem uninstall` removes the managed block, okfmem's skill
+links, and `okfmem.json` (only when all its handlers belong to okfmem); other
+instructions, skills, and hook files stay.
 
 ### Cursor CLI integration
 
