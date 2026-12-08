@@ -48,6 +48,15 @@ def test_copilot_home_defaults_to_dot_copilot(tmp_path, monkeypatch):
     assert mi.detect_harnesses()["copilot"] == str(home / ".copilot" / "copilot-instructions.md")
 
 
+def test_empty_copilot_home_falls_back_to_dot_copilot_not_cwd(tmp_path, monkeypatch):
+    home, repo, _ = isolated(tmp_path, monkeypatch)
+    monkeypatch.setenv("COPILOT_HOME", "")
+    assert Path(mi.copilot_home()) == home / ".copilot"
+    assert mi.detect_harnesses()["copilot"] == str(home / ".copilot" / "copilot-instructions.md")
+    assert mi.skill_dirs() == {"codex": str(home / ".agents" / "skills")}
+    assert Path(repo) not in Path(mi.copilot_home()).parents
+
+
 def test_copilot_only_init_writes_one_pointer_block_idempotently(tmp_path, monkeypatch, capsys):
     home, _, store = isolated(tmp_path, monkeypatch)
     path = instructions_path()
@@ -192,6 +201,23 @@ def test_copilot_status_reports_skills_instructions_and_project(tmp_path, monkey
     lines = capsys.readouterr().out.splitlines()
     codex_at = next(i for i, line in enumerate(lines) if line.startswith("Codex: "))
     assert lines[codex_at + 1] == "Copilot: " + after
+
+
+def test_copilot_status_with_copilot_home_reads_skills_from_copilot_home(tmp_path, monkeypatch):
+    import memory_copilot
+
+    custom = tmp_path / "custom copilot"
+    home, _, store = isolated(tmp_path, monkeypatch, copilot_home=custom)
+    for name in SKILLS:
+        skill = home / ".agents" / "skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(name, encoding="utf-8")
+    assert memory_copilot.status(str(store)).startswith("skills missing;")
+    for name in SKILLS:
+        skill = custom / "skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(name, encoding="utf-8")
+    assert memory_copilot.status(str(store)).startswith("skills available;")
 
 
 def test_uninstall_removes_only_okfmem_copilot_wiring(tmp_path, monkeypatch):

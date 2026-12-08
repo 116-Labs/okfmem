@@ -106,7 +106,7 @@ okfmem capture --now --harness codex --session "$CODEX_THREAD_ID" --cwd "$PWD" \
   --focus "$STORE_PATH/.okfmem/capture/focus-$CODEX_THREAD_ID.md" --trigger manual --store "$STORE_PATH"
 ```
 
-Antigravity has no session id and no runner: go straight to the fallback (Step 5) as for exit 3 with unknown identity.
+Antigravity and GitHub Copilot CLI have no session id and no runner yet: go straight to the fallback (Step 5) as for exit 3 with unknown identity.
 
 The engine copies the focus text into the job at hand-off, so a later save in the same session cannot change an in-flight request. A focus job is eligible even with one user turn and no tool use: it skips the activity floor and triage.
 

@@ -198,7 +198,8 @@ def codex_home():
 
 
 def copilot_home():
-    return os.path.abspath(os.path.expanduser(os.environ.get("COPILOT_HOME", "~/.copilot")))
+    # An empty COPILOT_HOME counts as unset, as skill_dirs() reads it; "" would resolve to cwd.
+    return os.path.abspath(os.path.expanduser(os.environ.get("COPILOT_HOME") or "~/.copilot"))
 
 
 def codex_instructions():
