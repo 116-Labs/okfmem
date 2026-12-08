@@ -401,6 +401,11 @@ def _session_files(harness):
     if harness == "claude-code":
         root = os.path.join(home, ".claude", "projects")
         return [os.path.join(root, d) for d in _listdir(root)], "claude-code"
+    if harness == "copilot":
+        copilot_home = os.path.abspath(
+            os.path.expanduser(os.environ.get("COPILOT_HOME") or os.path.join(home, ".copilot"))
+        )
+        return [os.path.join(copilot_home, "session-state")], "copilot"
     root = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(home, ".codex"), "sessions")
     return [root], "codex"
 
@@ -413,7 +418,7 @@ def _listdir(path):
 
 
 def find_transcript(harness, session):
-    if not SESSION_RE.fullmatch(session or ""):
+    if not SESSION_RE.fullmatch(session or "") or session in (".", ".."):
         raise EnqueueError(f"invalid session id {session!r}")
     roots, kind = _session_files(harness)
     matches = []
@@ -421,6 +426,14 @@ def find_transcript(harness, session):
     if kind == "claude-code":
         for d in roots:
             path = os.path.realpath(os.path.join(d, f"{session}.jsonl"))
+            if path in seen:
+                continue
+            if os.path.isfile(path) and _session_of(harness, path) == session:
+                seen.add(path)
+                matches.append(path)
+    elif kind == "copilot":
+        for root in roots:
+            path = os.path.realpath(os.path.join(root, session, "events.jsonl"))
             if path in seen:
                 continue
             if os.path.isfile(path) and _session_of(harness, path) == session:
@@ -459,7 +472,7 @@ def _project_for(store, cwd):
 
 def resolve_identity(store, harness, session=None, transcript=None, cwd=None):
     """(identity, upto) for a session; project comes from the recorded cwd (#183)."""
-    if harness not in ("claude-code", "codex"):
+    if harness not in ("claude-code", "codex", "copilot"):
         raise EnqueueError(f"no transcript reader for harness {harness!r}")
     if not transcript:
         if not session:
@@ -2095,7 +2108,7 @@ def _parser():
     ap.add_argument("--project", help="--retry-failed: only this project's jobs")
     ap.add_argument("--catch-up", action="store_true",
                     help="queue Claude Code sessions whose capture never ran")
-    ap.add_argument("--harness", help="claude-code or codex (stdin-hook default: claude-code)")
+    ap.add_argument("--harness", help="claude-code, codex, or copilot (stdin-hook default: claude-code)")
     ap.add_argument("--session", help="session id; its transcript is looked up")
     ap.add_argument("--transcript", help="transcript .jsonl path")
     ap.add_argument("--cwd", help="fallback cwd when the transcript records none")

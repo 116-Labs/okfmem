@@ -1,7 +1,7 @@
 """Transcript slices for background capture.
 
-Codex slices contain user/assistant text and command signatures only. Tool output
-is deliberately excluded, so a root cause visible only in tool output is absent.
+Codex and Copilot slices contain user/assistant text and command signatures only.
+Tool output is deliberately excluded, so a root cause visible only in tool output is absent.
 """
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ _ASSIGN = re.compile(
     r"['\"]?([A-Za-z0-9._\-/+]{8,})['\"]?"
 )
 _EXEC_CMD = re.compile(r"exec_command\s*\(\s*\{\s*cmd\s*:\s*(['\"])(.*?)\1", re.S)
+_HARNESSES = {"claude-code", "codex", "copilot"}
+_YAML_CWD_RE = re.compile(r"^cwd\s*:\s*(.+?)\s*$")
 
 
 def Turn(harness, project, session_id, ts, idx, role, text, tool_name=None):
@@ -78,8 +80,33 @@ def _codex_meta(record, path):
     return session, cwd
 
 
+def _copilot_workspace_cwd(path):
+    ws = Path(os.path.abspath(path)).parent / "workspace.yaml"
+    try:
+        with open(ws, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                match = _YAML_CWD_RE.match(line.rstrip("\r\n"))
+                if not match:
+                    continue
+                val = match.group(1)
+                if len(val) >= 2 and val[0] == val[-1] == '"':
+                    try:
+                        parsed = json.loads(val)
+                        val = parsed if isinstance(parsed, str) else val[1:-1]
+                    except ValueError:
+                        val = val[1:-1]
+                elif len(val) >= 2 and val[0] == val[-1] == "'":
+                    val = val[1:-1].replace("''", "'")
+                val = val.strip()
+                if val and val not in ("null", "~"):
+                    return val
+    except OSError:
+        return None
+    return None
+
+
 def transcript_identity(harness, path):
-    if harness not in {"claude-code", "codex"}:
+    if harness not in _HARNESSES:
         raise ValueError(f"unsupported harness: {harness}")
     first = b""
     session, cwd = Path(path).stem, _project(path)
@@ -97,6 +124,25 @@ def transcript_identity(harness, path):
                 if meta:
                     session, cwd = meta
                     break
+    elif harness == "copilot":
+        session = Path(os.path.abspath(path)).parent.name
+        cwd = None
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "session.start":
+                    continue
+                data = record.get("data")
+                ctx = data.get("context") if isinstance(data, dict) else None
+                raw_cwd = ctx.get("cwd") if isinstance(ctx, dict) else None
+                if isinstance(raw_cwd, str) and raw_cwd.strip():
+                    cwd = raw_cwd.strip()
+                break
+        if not cwd:
+            cwd = _copilot_workspace_cwd(path) or "unknown"
     else:
         scanned = records = 0
         candidate_session = None
@@ -186,8 +232,60 @@ def _codex_turns(record, identity, idx):
     return [Turn("codex", identity["cwd"], identity["session"], record.get("timestamp"), idx, role, text, tool)] if text else []
 
 
+def _copilot_turns(record, identity, idx):
+    if not isinstance(record, dict) or record.get("ephemeral"):
+        return []
+    typ = record.get("type")
+    if not isinstance(typ, str) or typ.endswith("_delta"):
+        return []
+    data = record.get("data")
+    if not isinstance(data, dict):
+        return []
+    tool = None
+    if typ in ("user.message", "assistant.message"):
+        content = data.get("content")
+        if not isinstance(content, str):
+            return []
+        role = "user" if typ == "user.message" else "assistant"
+        text = content
+    elif typ == "tool.execution_start":
+        role, tool = "tool", data.get("toolName", "unknown")
+        if not isinstance(tool, str):
+            return []
+        raw = data.get("arguments", "")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                pass
+        text = strip_signature(tool, raw)
+    else:
+        return []
+    text = scrub(text).strip()
+    return [Turn("copilot", identity["cwd"], identity["session"], record.get("timestamp"), idx, role, text, tool)] if text else []
+
+
 def _parse(harness, record, identity, idx):
-    return _claude_turns(record, identity, idx) if harness == "claude-code" else _codex_turns(record, identity, idx)
+    if harness == "claude-code":
+        return _claude_turns(record, identity, idx)
+    if harness == "copilot":
+        return _copilot_turns(record, identity, idx)
+    return _codex_turns(record, identity, idx)
+
+
+def _dedup_id(harness, record):
+    if harness == "codex":
+        payload = record.get("payload", {})
+        event_id = payload.get("id") or payload.get("call_id")
+        return event_id if isinstance(event_id, str) else record.get("timestamp")
+    data = record.get("data") if isinstance(record.get("data"), dict) else {}
+    raw_mid, raw_rid = data.get("messageId"), record.get("id")
+    if isinstance(raw_mid, str) and raw_mid:
+        return raw_mid
+    if isinstance(raw_rid, str) and raw_rid:
+        return raw_rid
+    ts = record.get("timestamp")
+    return ts if isinstance(ts, (str, int, float)) else None
 
 
 def extract_file(harness, path):
@@ -201,10 +299,8 @@ def extract_file(harness, path):
             except ValueError:
                 continue
             turns = _parse(harness, record, identity, idx)
-            if harness == "codex" and turns:
-                payload = record.get("payload", {})
-                event_id = payload.get("id") or payload.get("call_id")
-                event_id = event_id if isinstance(event_id, str) else record.get("timestamp")
+            if harness in ("codex", "copilot") and turns:
+                event_id = _dedup_id(harness, record)
                 unique = []
                 for turn in turns:
                     key = (event_id, turn["role"], turn["text"])
@@ -264,7 +360,7 @@ def _truncate_record(turns, cap):
 
 def read_since(harness, path, offset, cap_bytes, upto=None):
     """`upto` bounds the slice: no record starting at or after it is read."""
-    if harness not in {"claude-code", "codex"}:
+    if harness not in _HARNESSES:
         raise ValueError(f"unsupported harness: {harness}")
     identity = transcript_identity(harness, path)
     turns, total, end, stats = [], 0, offset, {"truncated_records": 0}

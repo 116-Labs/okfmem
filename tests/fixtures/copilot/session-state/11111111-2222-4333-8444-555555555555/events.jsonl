@@ -1,0 +1,12 @@
+{"id":"evt-001","parentId":null,"timestamp":"2026-12-08T10:00:00.000Z","type":"session.start","data":{"copilotVersion":"1.0.122","context":{"cwd":"/Users/you/sample-repo"}}}
+{"id":"evt-002","parentId":"evt-001","timestamp":"2026-12-08T10:00:05.000Z","type":"user.message","data":{"content":"Check tests with key sk-abcdefghijklmnopqrst"}}
+{"id":"evt-003","parentId":"evt-002","timestamp":"2026-12-08T10:00:06.000Z","type":"assistant.message_delta","data":{"messageId":"msg-001","deltaContent":"DELTA_ONLY_FRAGMENT"}}
+{"id":"evt-004","parentId":"evt-003","timestamp":"2026-12-08T10:00:07.000Z","type":"assistant.message","data":{"messageId":"msg-001","content":"I will run the test suite now."}}
+{"id":"evt-004b","parentId":"evt-004","timestamp":"2026-12-08T10:00:07.500Z","type":"assistant.message","data":{"messageId":"msg-001","content":"I will run the test suite now."}}
+{"id":"evt-005","parentId":"evt-004","timestamp":"2026-12-08T10:00:08.000Z","type":"assistant.message","ephemeral":true,"data":{"messageId":"msg-ephemeral","content":"EPHEMERAL_NOISE"}}
+{"id":"evt-006","parentId":"evt-004","timestamp":"2026-12-08T10:00:09.000Z","type":"tool.execution_start","data":{"toolCallId":"call-001","toolName":"bash","arguments":{"command":"pytest -q","description":"Run unit tests"}}}
+{"id":"evt-007","parentId":"evt-006","timestamp":"2026-12-08T10:00:10.000Z","type":"tool.shell_output","data":{"toolCallId":"call-001","output":"SHELL_OUTPUT_SECRET_BODY"}}
+{"id":"evt-008","parentId":"evt-007","timestamp":"2026-12-08T10:00:11.000Z","type":"tool.execution_complete","data":{"toolCallId":"call-001","success":true,"result":{"content":"COMPLETE_TOOL_OUTPUT_BODY"}}}
+{not valid json at all
+{"id":"evt-009","parentId":"evt-008","timestamp":"2026-12-08T10:00:12.000Z","type":"assistant.message","data":{"messageId":"msg-002","chunkIndex":0,"chunkCount":2,"content":"All tests passed (part 1)."}}
+{"id":"evt-010","parentId":"evt-009","timestamp":"2026-12-08T10:00:12.500Z","type":"assistant.message","data":{"messageId":"msg-002","chunkIndex":1,"chunkCount":2,"content":"Summary saved (part 2)."}}
