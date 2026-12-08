@@ -3865,6 +3865,11 @@ def cmd_run(
         action = wire_hooks(store, dry_run)
         print(f"{glyph('ok')} Codex hooks {action}; review/trust with /hooks; policy may disable execution")
 
+    if apply_config and wire_hook and harnesses.get("copilot"):
+        import memory_copilot
+        action = memory_copilot.wire_hooks(store, dry_run)
+        print(f"{glyph('ok')} Copilot hooks {action}")
+
     # --- 8. leftover claude-memory clone (migration cleanup, warn only) ----
     legacy = detect_legacy_clone()
     if legacy:
