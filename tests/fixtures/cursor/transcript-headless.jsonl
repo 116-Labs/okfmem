@@ -1,0 +1,3 @@
+{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Monday, Dec 7, 2026, 9:35 PM (UTC-8)</timestamp>\n<user_query>\nsay hi\n</user_query>"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"Hi."}]}}
+{"type":"turn_ended","status":"success"}
