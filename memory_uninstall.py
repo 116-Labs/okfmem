@@ -7,7 +7,8 @@ okfmem's own installer/init created, and nothing else.
 Does four things:
 
   1. Remove the managed MEMORY-POINTER block from each detected harness's
-     global file (~/.claude/CLAUDE.md, ~/.gemini/config/AGENTS.md) -- the
+     global file (~/.claude/CLAUDE.md, ~/.gemini/config/AGENTS.md,
+     $COPILOT_HOME/copilot-instructions.md) -- the
      inverse of memory_init.upsert_pointer. Surrounding content is untouched.
   2. Remove the engine's skill links/junctions/copies from each harness's
      skill dir -- the inverse of memory_init.link_skills. A real (unmanaged)
@@ -141,11 +142,11 @@ def unlink_skills(dry_run, include_codex=False):
     names += [n for n in mi.RETIRED_SKILLS if n not in names]
     dirs = mi.skill_dirs()
     if include_codex:
-        dirs.update({"codex": os.path.join(os.path.expanduser("~"), ".agents", "skills"), "codex_legacy": os.path.join(mi.codex_home(), "skills")})
+        dirs.update({"codex": os.path.join(os.path.expanduser("~"), ".agents", "skills"), "codex_legacy": os.path.join(mi.codex_home(), "skills"), "copilot": os.path.join(mi.copilot_home(), "skills")})
     for harness, dest in dirs.items():
         for name in names:
             link = os.path.join(dest, name)
-            if harness.startswith("codex") and os.path.lexists(link):
+            if harness.startswith(("codex", "copilot")) and os.path.lexists(link):
                 expected = os.path.realpath(os.path.join(engine, name))
                 recorded = mi._managed_copy_target(link)
                 actual = os.path.realpath(recorded or link)
@@ -321,6 +322,10 @@ def main():
     from memory_codex import wire_hooks
     print("Codex hooks: " + wire_hooks(store, dry_run, remove=True))
     pacts = [(n, remove_pointer(p, dry_run), p) for n, p in harnesses.items() if p]
+    # Copilot may be gone already while its instructions file still holds our block.
+    copilot_file = os.path.join(mi.copilot_home(), "copilot-instructions.md")
+    if not harnesses.get("copilot") and remove_pointer(copilot_file, True) == "removed":
+        pacts.append(("copilot", remove_pointer(copilot_file, dry_run), copilot_file))
     pchg = [a for a in pacts if a[1] == "removed"]
     changes += len(pchg)
     if pchg:

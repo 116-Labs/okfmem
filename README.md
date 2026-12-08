@@ -189,7 +189,7 @@ The usual objection is "how is this different from just writing markdown files?"
 
 | | Source of truth | Daemon? | Database? | Cross-harness? | Decay / archival? |
 |---|---|---|---|---|---|
-| **okfmem** | plain OKF markdown in git | no (session-end hook) | no | yes (Claude Code + Antigravity) | yes (Ebbinghaus, never deletes) |
+| **okfmem** | plain OKF markdown in git | no (session-end hook) | no | yes (Claude Code, Codex, Copilot CLI, Antigravity) | yes (Ebbinghaus, never deletes) |
 | Claude Code native memory | markdown | no | no | no (Claude Code only) | no (grows unbounded) |
 | DB-backed memory frameworks | SQLite / vector (markdown = export) | typically | yes | varies | yes |
 
@@ -271,7 +271,7 @@ It sets your Claude Code `statusLine` to the badge **only when you have none** �
 **Failed-save piece (optional):** `okfmem statusline` prints `okfmem ⚠ N failed saves` while N failed saves wait for a retry, and nothing otherwise, so add it to your own status line command. `okfmem init --wire-save-failures` does it for Claude Code: it asks `[y/N]`, keeps your existing `statusLine` command and runs it first (`okfmem statusline --wrap '<your command>'`), and prints the manual command when non-interactive.
 
 ### 2. Initialization & Wiring (`okfmem init`)
-Scans your system for supported harnesses (Claude Code, Antigravity) and writes a managed `<!-- MEMORY-POINTER v1 -->` block into their global prompts so the AI knows where to find the memory. (The `install.sh` script runs this automatically — but only for the repo it runs in, so **run `okfmem init` once inside each new repo** you want project memory for; see [Per-repo setup](#per-repo-setup-okfmem-init).)
+Scans your system for supported harnesses (Claude Code, Codex, GitHub Copilot CLI, Antigravity) and writes a managed `<!-- MEMORY-POINTER v1 -->` block into their global prompts so the AI knows where to find the memory. (The `install.sh` script runs this automatically — but only for the repo it runs in, so **run `okfmem init` once inside each new repo** you want project memory for; see [Per-repo setup](#per-repo-setup-okfmem-init).)
 
 ### 3. Backfill Metadata (`okfmem backfill`)
 An idempotent tool that stamps required YAML frontmatter (like `importance`, `pinned`, `created`) onto all durable pages. (The `install.sh` script runs this automatically).
@@ -534,5 +534,23 @@ References: [instructions](https://learn.chatgpt.com/docs/agent-configuration/ag
 [skills](https://learn.chatgpt.com/docs/build-skills),
 [hooks](https://learn.chatgpt.com/docs/hooks),
 [permissions](https://learn.chatgpt.com/docs/permissions/sandboxing).
+
+### Copilot CLI integration
+
+GitHub Copilot CLI (`copilot`) **1.0.122** is the minimum validated release.
+`okfmem init` wires it when `copilot` is on PATH, behind the same `[y/N]`
+config prompt as the other harnesses; `--dry-run` writes nothing.
+
+- Instructions: a managed pointer block in `$COPILOT_HOME/copilot-instructions.md`
+  (`COPILOT_HOME` defaults to `~/.copilot`). Your own text in that file is kept.
+- Skills: linked into `~/.agents/skills`. Copilot reads that directory only while
+  `COPILOT_HOME` is unset, so with `COPILOT_HOME` set init also links them into
+  `$COPILOT_HOME/skills`.
+- Status: `okfmem status` prints a `Copilot:` line (skills, instructions, project
+  state). Lifecycle hooks are not wired yet.
+
+Starting Copilot with `--no-custom-instructions` disables recall, since the
+pointer lives in the instructions file. `okfmem uninstall` removes only the
+managed block and okfmem's skill links; other instructions and skills stay.
 
 Gaal renders its skills (`.claude/skills/gaal-*`, `.agents/skills/gaal-*`) from its templates when it dispatches a run, so they are not committed here; `gaal skills render` writes them locally, to read or to run one by hand.

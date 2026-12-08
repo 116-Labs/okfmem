@@ -197,6 +197,11 @@ def codex_home():
     return os.path.abspath(os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex")))
 
 
+def copilot_home():
+    # An empty COPILOT_HOME counts as unset, as skill_dirs() reads it; "" would resolve to cwd.
+    return os.path.abspath(os.path.expanduser(os.environ.get("COPILOT_HOME") or "~/.copilot"))
+
+
 def codex_instructions():
     override = os.path.join(codex_home(), "AGENTS.override.md")
     return override if os.path.isfile(override) and os.path.getsize(override) else os.path.join(codex_home(), "AGENTS.md")
@@ -1032,7 +1037,7 @@ def detect_harnesses():
     home = os.path.expanduser("~")
     claude_dir = os.path.join(home, ".claude")
     gemini_dir = os.path.join(home, ".gemini")
-    return {
+    found = {
         "codex": codex_instructions() if shutil.which("codex") else None,
         "claude_code": os.path.join(claude_dir, "CLAUDE.md")
         if os.path.isdir(claude_dir)
@@ -1041,6 +1046,10 @@ def detect_harnesses():
         if (os.path.isdir(gemini_dir) or shutil.which("agy"))
         else None,
     }
+    # Present only when installed, so init output without Copilot stays as before (#284).
+    if shutil.which("copilot"):
+        found["copilot"] = os.path.join(copilot_home(), "copilot-instructions.md")
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -1597,10 +1606,15 @@ def skill_dirs():
     # Codex: require the `codex` binary on PATH. A bare ~/.codex can linger after
     # an uninstall (or be created by another tool) holding nothing but a skills/
     # dir -- the dir alone is too weak a signal, and gating on it links skills
-    # for an app that isn't actually present.
-    if shutil.which("codex"):
+    # for an app that isn't actually present. Copilot reads ~/.agents/skills
+    # too, but only while COPILOT_HOME is unset; otherwise $COPILOT_HOME/skills.
+    copilot = shutil.which("copilot")
+    if shutil.which("codex") or copilot:
         out["codex"] = os.path.join(home, ".agents", "skills")
+    if shutil.which("codex"):
         out["codex_legacy"] = os.path.join(codex_home(), "skills")
+    if copilot and os.environ.get("COPILOT_HOME"):
+        out["copilot"] = os.path.join(copilot_home(), "skills")
     # Antigravity: its ~/.gemini home dir OR the `agy` binary on PATH.
     if os.path.isdir(os.path.join(home, ".gemini")) or shutil.which("agy"):
         out["antigravity"] = os.path.join(home, ".gemini", "config", "skills")
@@ -3610,7 +3624,7 @@ def cmd_run(
     # --- 2. registry -------------------------------------------------------
     reg, drift = build_registry(store, claude_projects)
     # Non-native harnesses own mappings without a Claude memory link.
-    if harnesses.get("codex") or harnesses.get("antigravity"):
+    if harnesses.get("codex") or harnesses.get("antigravity") or harnesses.get("copilot"):
         existing = _load_registry(os.path.join(store, "registry.json"))
         for key in ("map", "overrides"):
             # A local root that is gone is drift, as in `build_registry` (#81).
@@ -4174,8 +4188,10 @@ def attached_store_fetch_note(a):
 
 
 def cmd_status(store, show_all=False, project_filter=None):
+    import memory_copilot
     from memory_codex import status
     print("Codex: " + status(store))
+    print("Copilot: " + memory_copilot.status(store))
     home = os.path.expanduser("~")
     harnesses = detect_harnesses()
     reg_path = os.path.join(store, "registry.json")
