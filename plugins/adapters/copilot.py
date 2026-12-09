@@ -35,6 +35,9 @@ def iter_turns(root=DEFAULT_ROOT, project=None, store=None):
     if not root.is_dir():
         return
     for path in sorted(root.glob("*/events.jsonl")):
-        for turn in extract_file(path, store):
-            if project is None or turn["project"] == project:
-                yield turn
+        try:
+            for turn in extract_file(path, store):
+                if project is None or turn["project"] == project:
+                    yield turn
+        except OSError:
+            continue

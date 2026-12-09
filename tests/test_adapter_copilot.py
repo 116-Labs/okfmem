@@ -147,6 +147,56 @@ def test_missing_copilot_root_indexes_nothing_without_error(tmp_path, monkeypatc
     assert captured.err == ""
 
 
+def test_unreadable_copilot_session_is_skipped_and_readable_one_indexed(
+    tmp_path, monkeypatch, capsys
+):
+    db = tmp_path / "sessions.db"
+    store = tmp_path / "store"
+    store.mkdir()
+    root = tmp_path / "session-state"
+    _write_copilot_session(root, "sess-locked", str(tmp_path), "lockedzebra text")
+    _write_copilot_session(root, "sess-open", str(tmp_path), "readablegiraffe text")
+
+    real_extract = memory_search.copilot._extract_file
+
+    def fake_extract(harness, path):
+        if Path(path).parent.name == "sess-locked":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_extract(harness, path)
+
+    monkeypatch.setattr(memory_search.copilot, "_extract_file", fake_extract)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "okfmem search",
+            "index",
+            "--copilot-root",
+            str(root),
+            "--claude-root",
+            str(tmp_path / "none"),
+            "--agy-path",
+            str(tmp_path / "none"),
+            "--codex-root",
+            str(tmp_path / "none"),
+            "--store",
+            str(store),
+            "--db",
+            str(db),
+        ],
+    )
+    memory_search.main()
+    captured = capsys.readouterr()
+    assert "indexed 1 turns" in captured.out
+    assert captured.err == ""
+
+    con = sqlite3.connect(db)
+    texts = [t for (t,) in con.execute("SELECT text FROM turns").fetchall()]
+    con.close()
+    assert any("readablegiraffe" in t for t in texts)
+    assert not any("lockedzebra" in t for t in texts)
+
+
 def test_distill_includes_copilot_turns(tmp_path, monkeypatch, capsys):
     repo = tmp_path / "copilot-distill-repo"
     repo.mkdir()
