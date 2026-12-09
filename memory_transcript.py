@@ -1,6 +1,6 @@
 """Transcript slices for background capture.
 
-Codex and Copilot slices contain user/assistant text and command signatures only.
+Codex, Copilot and Cursor slices contain user/assistant text and command signatures only.
 Tool output is deliberately excluded, so a root cause visible only in tool output is absent.
 """
 from __future__ import annotations
@@ -30,8 +30,10 @@ _ASSIGN = re.compile(
     r"['\"]?([A-Za-z0-9._\-/+]{8,})['\"]?"
 )
 _EXEC_CMD = re.compile(r"exec_command\s*\(\s*\{\s*cmd\s*:\s*(['\"])(.*?)\1", re.S)
-_HARNESSES = {"claude-code", "codex", "copilot"}
+_HARNESSES = {"claude-code", "codex", "copilot", "cursor"}
 _YAML_CWD_RE = re.compile(r"^cwd\s*:\s*(.+?)\s*$")
+_CURSOR_TS_RE = re.compile(r"<timestamp>(.*?)</timestamp>", re.S)
+_CURSOR_QUERY_RE = re.compile(r"<user_query>(.*)</user_query>", re.S)
 
 
 def Turn(harness, project, session_id, ts, idx, role, text, tool_name=None):
@@ -105,6 +107,28 @@ def _copilot_workspace_cwd(path):
     return None
 
 
+def _cursor_cwd(path):
+    parts = Path(os.path.abspath(path)).parts
+    slug = None
+    if len(parts) >= 5 and parts[-5] == "projects" and parts[-3] == "agent-transcripts":
+        slug = parts[-4]
+    elif len(parts) >= 4 and parts[-4] == "projects" and parts[-2] == "agent-transcripts":
+        slug = parts[-3]
+    elif len(parts) >= 3 and parts[-3] == "projects":
+        slug = parts[-2]
+    if not slug:
+        return "unknown"
+    from memory_init import decode_root
+
+    try:
+        decoded = decode_root(slug)
+    except OSError:
+        return "unknown"
+    if decoded != slug and os.path.isabs(decoded) and os.path.isdir(decoded):
+        return decoded
+    return "unknown"
+
+
 def transcript_identity(harness, path):
     if harness not in _HARNESSES:
         raise ValueError(f"unsupported harness: {harness}")
@@ -143,6 +167,9 @@ def transcript_identity(harness, path):
                 break
         if not cwd:
             cwd = _copilot_workspace_cwd(path) or "unknown"
+    elif harness == "cursor":
+        session = Path(path).stem
+        cwd = _cursor_cwd(path)
     else:
         scanned = records = 0
         candidate_session = None
@@ -265,11 +292,62 @@ def _copilot_turns(record, identity, idx):
     return [Turn("copilot", identity["cwd"], identity["session"], record.get("timestamp"), idx, role, text, tool)] if text else []
 
 
+def _cursor_turns(record, identity, idx):
+    if not isinstance(record, dict):
+        return []
+    role = record.get("role")
+    if role not in ("user", "assistant"):
+        return []
+    msg = record.get("message")
+    if not isinstance(msg, dict):
+        return []
+    content = msg.get("content")
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+    if not isinstance(blocks, list):
+        return []
+    turns = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        typ = block.get("type")
+        if typ == "text":
+            raw = block.get("text")
+            if not isinstance(raw, str):
+                continue
+            ts = record.get("timestamp")
+            if role == "user":
+                if ts is None:
+                    ts_match = _CURSOR_TS_RE.search(raw)
+                    if ts_match:
+                        ts = ts_match.group(1).strip() or None
+                q_match = _CURSOR_QUERY_RE.search(raw)
+                if q_match:
+                    raw = q_match.group(1)
+            text = scrub(raw).strip()
+            if text:
+                turns.append(
+                    Turn("cursor", identity["cwd"], identity["session"], ts, idx + len(turns), role, text)
+                )
+        elif typ == "tool_use":
+            name = block.get("name", "unknown")
+            if not isinstance(name, str) or not name:
+                continue
+            sig = strip_signature(name, block.get("input")).strip()
+            if sig:
+                turns.append(
+                    Turn("cursor", identity["cwd"], identity["session"],
+                         record.get("timestamp"), idx + len(turns), "tool", sig, name)
+                )
+    return turns
+
+
 def _parse(harness, record, identity, idx):
     if harness == "claude-code":
         return _claude_turns(record, identity, idx)
     if harness == "copilot":
         return _copilot_turns(record, identity, idx)
+    if harness == "cursor":
+        return _cursor_turns(record, identity, idx)
     return _codex_turns(record, identity, idx)
 
 
