@@ -24,12 +24,15 @@ DEFAULT_ROOT = os.path.join(
 
 
 def extract_file(path, store=None):
-    for turn in _extract_file(HARNESS, path):
-        try:
-            project = resolve_project(store or os.path.expanduser("~/okfmem-store"), turn["project"])["project"]
-        except OSError:
-            project = None
-        yield {**turn, "project": project or os.path.basename(turn["project"].rstrip("/\\")) or "unknown"}
+    try:
+        for turn in _extract_file(HARNESS, path):
+            try:
+                project = resolve_project(store or os.path.expanduser("~/okfmem-store"), turn["project"])["project"]
+            except OSError:
+                project = None
+            yield {**turn, "project": project or os.path.basename(turn["project"].rstrip("/\\")) or "unknown"}
+    except OSError:
+        return
 
 
 def iter_turns(root=DEFAULT_ROOT, project=None, store=None):
