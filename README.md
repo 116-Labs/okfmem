@@ -552,6 +552,10 @@ config prompt as the other harnesses; `--dry-run` writes nothing.
   user hooks.
 - Status: `okfmem status` prints a `Copilot:` line (skills, instructions, project
   state, hooks).
+- Search & distill: `okfmem index --copilot-root PATH --store PATH` includes
+  Copilot session-state JSONL (default `$COPILOT_HOME/session-state`);
+  `okfmem search QUERY --harness copilot` filters it, and `okfmem distill`
+  accepts `--copilot-root`.
 
 Setting `disableAllHooks` or starting Copilot with `--no-custom-instructions`
 turns recall off. `okfmem uninstall` removes the managed block, okfmem's skill
