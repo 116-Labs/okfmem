@@ -649,6 +649,9 @@ def trigger_stdin_hook(args, store):
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("hook payload is not a JSON object")
+        if "cursor_version" in payload:
+            log(store, "stdin-hook: Cursor payload, nothing queued")
+            return 0
         harness = args.harness or "claude-code"
         if harness not in BACKEND_FOR_HARNESS:
             log(store, f"stdin-hook: no runner for {harness}, nothing queued")

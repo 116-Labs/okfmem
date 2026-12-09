@@ -1422,14 +1422,9 @@ def write_registry(store, reg, dry_run, home=None):
 # ---------------------------------------------------------------------------
 # Pointer upsert
 # ---------------------------------------------------------------------------
-def upsert_pointer(path, dry_run, store=None):
-    """Insert or replace the managed pointer block in `path`. Returns action."""
-    existing = ""
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
-            existing = f.read()
-
-    pointer = POINTER_BLOCK if store is None else (
+def pointer_text(store=None):
+    """Return the managed pointer block for `store` (or default `POINTER_BLOCK`)."""
+    return POINTER_BLOCK if store is None else (
         f"{MARKER_OPEN}\n## Memory\n"
         f'Use the private store at "{store}". At session start, run okfmem pull --quiet with --store set to that exact path (fail open), then okfmem init --resolve-project with the same --store. Quote the path using your current shell.\n'
         "Read only STATE.md and MEMORY.md from the returned memory_dir before starting work; open durable pages on demand.\n"
@@ -1437,6 +1432,16 @@ def upsert_pointer(path, dry_run, store=None):
         "If uninitialized, run okfmem init from this repository. Use okfmem-save to save active state and durable insights.\n"
         f"{MARKER_CLOSE}"
     )
+
+
+def upsert_pointer(path, dry_run, store=None):
+    """Insert or replace the managed pointer block in `path`. Returns action."""
+    existing = ""
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            existing = f.read()
+
+    pointer = pointer_text(store)
     block_re = re.compile(
         re.escape(MARKER_OPEN) + r".*?" + re.escape(MARKER_CLOSE),
         re.DOTALL,
@@ -3873,6 +3878,11 @@ def cmd_run(
         from memory_codex import wire_hooks
         action = wire_hooks(store, dry_run)
         print(f"{glyph('ok')} Codex hooks {action}; review/trust with /hooks; policy may disable execution")
+
+    if apply_config and wire_hook and cursor_installed():
+        import memory_cursor
+        action = memory_cursor.wire_hooks(store, dry_run)
+        print(f"{glyph('ok')} Cursor hooks {action}")
 
     if apply_config and wire_hook and harnesses.get("copilot"):
         import memory_copilot

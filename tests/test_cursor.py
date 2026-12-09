@@ -83,12 +83,14 @@ def test_cursor_only_init_links_skills_idempotently(tmp_path, monkeypatch, capsy
     assert any("skills" in line and "all linked" in line for line in out.splitlines())
 
 
-def test_cursor_only_init_writes_nothing_to_cursor_dir_or_repo(tmp_path, monkeypatch):
+def test_cursor_only_init_writes_only_hooks_to_cursor_dir_and_nothing_to_repo(
+    tmp_path, monkeypatch
+):
     custom = tmp_path / "custom cursor"
     home, repo, store = isolated(tmp_path, monkeypatch, cursor_config_dir=custom)
     mi.cmd_run(str(store), False, False, assume_yes=True)
     assert not (home / ".cursor").exists()
-    assert not custom.exists()
+    assert (custom / "hooks.json").is_file()
     assert not (home / ".claude").exists()
     assert not (home / ".codex").exists()
     assert _snapshot(repo) == {}
@@ -183,7 +185,7 @@ def test_cursor_status_reports_skills_instructions_project_and_hooks(
     after = memory_cursor.status(str(store))
     assert after == (
         "skills available; instructions via sessionStart hook; "
-        "project ready; hooks not configured"
+        "project ready; hooks configured"
     )
     capsys.readouterr()
     mi.cmd_status(str(store))
@@ -218,3 +220,330 @@ def test_uninstall_keeps_unrelated_link_in_agents_skills(tmp_path, monkeypatch):
     (dest / "okfmem").symlink_to(other, target_is_directory=True)
     mu.unlink_skills(False, include_codex=True)
     assert (dest / "okfmem").is_symlink()
+
+
+def test_cursor_init_wires_hooks_idempotently_and_preserves_user_entries(
+    tmp_path, monkeypatch
+):
+    import memory_cursor
+
+    home, _, store = isolated(tmp_path, monkeypatch)
+    hooks_file = home / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    user_start = {"type": "command", "command": "echo user-start"}
+    user_stop = {"type": "command", "command": "echo user-stop"}
+    stale_okfmem = {
+        "type": "command",
+        "command": "python3 /old/memory_cursor.py --event sessionStart --store /old",
+    }
+    hooks_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "hooks": {
+                    "sessionStart": [user_start, stale_okfmem],
+                    "stop": [user_stop],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mi.cmd_run(str(store), False, False, assume_yes=True)
+    data = json.loads(hooks_file.read_text(encoding="utf-8"))
+    assert data["version"] == 1
+    assert data["hooks"]["stop"] == [user_stop]
+    assert len(data["hooks"]["sessionStart"]) == 2
+    assert data["hooks"]["sessionStart"][0] == user_start
+    assert memory_cursor.managed(data["hooks"]["sessionStart"][1])
+    assert len(data["hooks"]["sessionEnd"]) == 1
+    assert memory_cursor.managed(data["hooks"]["sessionEnd"][0])
+    assert (home / ".cursor" / "hooks.json.okfmem-backup").is_file()
+    assert memory_cursor.wire_hooks(str(store)) == "unchanged"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "{not json",
+        "[]",
+        json.dumps({"hooks": []}),
+        json.dumps({"hooks": {"sessionStart": "bad"}}),
+    ],
+)
+def test_cursor_invalid_hooks_json_left_untouched(tmp_path, monkeypatch, raw):
+    import memory_cursor
+
+    home, _, store = isolated(tmp_path, monkeypatch)
+    hooks_file = home / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    hooks_file.write_text(raw, encoding="utf-8")
+    res = memory_cursor.wire_hooks(str(store))
+    assert "invalid" in res and "untouched" in res
+    assert hooks_file.read_text(encoding="utf-8") == raw
+
+
+def test_cursor_unreadable_hooks_json_left_untouched(tmp_path, monkeypatch):
+    import builtins
+    import memory_cursor
+
+    home, _, store = isolated(tmp_path, monkeypatch)
+    hooks_file = home / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    hooks_file.write_text('{"version": 1, "hooks": {}}\n', encoding="utf-8")
+    real_open = builtins.open
+
+    def fail_open(path, *args, **kwargs):
+        if str(path) == str(hooks_file):
+            raise PermissionError("denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fail_open)
+    res = memory_cursor.wire_hooks(str(store))
+    assert "unreadable" in res and "untouched" in res
+
+
+def test_cursor_wire_hooks_windows_quoting(tmp_path, monkeypatch):
+    import memory_cursor
+
+    spaced = tmp_path / "cursor dir"
+    _, _, store = isolated(tmp_path, monkeypatch, cursor_config_dir=spaced)
+    monkeypatch.setattr(memory_cursor.os, "name", "nt")
+    res = memory_cursor.wire_hooks(str(store))
+    assert res == "configured (execution unverified)"
+    data = json.loads((spaced / "hooks.json").read_text(encoding="utf-8"))
+    entry = data["hooks"]["sessionStart"][0]
+    assert memory_cursor.managed(entry)
+    assert entry["command"] == subprocess.list2cmdline(
+        [
+            memory_cursor.sys.executable,
+            memory_cursor.os.path.abspath(memory_cursor.__file__),
+            "--event",
+            "sessionStart",
+            "--store",
+            str(store),
+        ]
+    )
+
+
+def test_cursor_session_start_injects_pointer_session_id_and_notice(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+    import memory_cursor
+
+    _, repo, store = isolated(tmp_path, monkeypatch)
+    other_dir = tmp_path / "elsewhere"
+    other_dir.mkdir()
+    monkeypatch.chdir(other_dir)
+
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["cwd"] = memory_cursor.os.getcwd()
+        return subprocess.CompletedProcess(
+            argv, 0, stdout="okfmem: failed save notice\n", stderr=""
+        )
+
+    monkeypatch.setattr(memory_cursor.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        memory_cursor.sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "conversation_id": "c1",
+                    "workspace_roots": [str(repo)],
+                    "cursor_version": "x",
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        ["memory_cursor.py", "--event", "sessionStart", "--store", str(store)],
+    )
+    memory_cursor.main()
+    out = capsys.readouterr().out
+    parsed = json.loads(out)
+    ctx = parsed["additional_context"]
+    assert mi.pointer_text(str(store)) in ctx
+    assert "c1" in ctx
+    assert "okfmem: failed save notice" in ctx
+    assert Path(seen["cwd"]) == repo
+    assert "memory_pull.py" in seen["argv"][1]
+
+
+def test_cursor_session_end_and_error_paths(tmp_path, monkeypatch, capsys):
+    import io
+    import memory_cursor
+
+    _, _, store = isolated(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(memory_cursor.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        memory_cursor.sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "conversation_id": "c1",
+                    "workspace_roots": [str(tmp_path / "missing-root")],
+                    "cursor_version": "x",
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        ["memory_cursor.py", "--event", "sessionEnd", "--store", str(store)],
+    )
+    memory_cursor.main()
+    assert len(calls) == 1
+    assert "memory_consolidate.py" in calls[0][0][1]
+    assert calls[0][1]["env"]["OKFMEM_NO_STATUS"] == "1"
+    assert capsys.readouterr().out == ""
+
+    # Bad JSON fails open with no output
+    monkeypatch.setattr(memory_cursor.sys, "stdin", io.StringIO("{bad"))
+    memory_cursor.main()
+    assert capsys.readouterr().out == ""
+
+    # Timeout fails open with no output
+    def raise_timeout(*_a, **_kw):
+        raise subprocess.TimeoutExpired("cmd", 110)
+
+    monkeypatch.setattr(memory_cursor.subprocess, "run", raise_timeout)
+    monkeypatch.setattr(memory_cursor.sys, "stdin", io.StringIO("{}"))
+    memory_cursor.main()
+    assert capsys.readouterr().out == ""
+
+    # OKFMEM_INTERNAL=1 is a no-op
+    monkeypatch.setenv("OKFMEM_INTERNAL", "1")
+    called = []
+    monkeypatch.setattr(
+        memory_cursor.subprocess, "run", lambda *a, **kw: called.append(a)
+    )
+    memory_cursor.main()
+    assert called == []
+
+
+def test_upsert_pointer_matches_pointer_text_byte_for_byte(tmp_path):
+    assert mi.pointer_text(None) == mi.POINTER_BLOCK
+    target = tmp_path / "CLAUDE.md"
+    store = tmp_path / "my store"
+    mi.upsert_pointer(str(target), False, store=str(store))
+    assert target.read_text(encoding="utf-8") == mi.pointer_text(str(store)) + "\n"
+
+
+def test_cursor_payload_ignored_by_claude_stdin_hooks(tmp_path, monkeypatch):
+    import io
+    import memory_capture as mcap
+    import memory_consolidate as mcon
+
+    _, _, store = isolated(tmp_path, monkeypatch)
+    transcript = tmp_path / "secret-transcript.jsonl"
+    transcript.write_text('{"type":"user","message":{"content":"secret"}}\n')
+
+    # memory_consolidate.py --stdin-hook
+    monkeypatch.setattr(
+        mcon.sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {"cursor_version": "1.0", "transcript_path": str(transcript)}
+            )
+        ),
+    )
+
+    class Args:
+        transcript = None
+        stdin_hook = True
+
+    payload = mcon.read_hook_payload(Args())
+    assert payload == {}
+    assert mcon.load_transcript(Args(), payload) is None
+
+    # memory_capture.py --stdin-hook
+    monkeypatch.setattr(
+        mcap.sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "cursor_version": "1.0",
+                    "conversation_id": "c1",
+                    "transcript_path": str(transcript),
+                }
+            )
+        ),
+    )
+
+    class CapArgs:
+        harness = None
+        trigger = None
+        catch_up = False
+
+    rc = mcap.trigger_stdin_hook(CapArgs(), str(store))
+    assert rc == 0
+    cap_dir = Path(mcap.capture_dir(str(store)))
+    assert not (cap_dir / "queue").exists()
+    assert not (cap_dir / "ledger.json").exists()
+    log_text = (cap_dir / "capture.log").read_text(encoding="utf-8")
+    assert "stdin-hook: Cursor payload, nothing queued" in log_text
+
+
+def test_cursor_uninstall_removes_only_okfmem_hooks(tmp_path, monkeypatch):
+    home, _, store = isolated(tmp_path, monkeypatch)
+    hooks_file = home / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    user_entry = {"type": "command", "command": "echo keep-me"}
+    hooks_file.write_text(
+        json.dumps({"version": 1, "hooks": {"sessionStart": [user_entry]}}),
+        encoding="utf-8",
+    )
+    mi.cmd_run(str(store), False, False, assume_yes=True)
+
+    monkeypatch.setattr(mi.shutil, "which", lambda _name: None)
+    monkeypatch.setattr("sys.argv", ["memory_uninstall.py", "--store", str(store)])
+    mu.main()
+    data = json.loads(hooks_file.read_text(encoding="utf-8"))
+    assert data["hooks"]["sessionStart"] == [user_entry]
+    assert "sessionEnd" not in data["hooks"]
+    assert not (home / ".cursor" / "hooks.json.okfmem-backup").exists()
+
+
+def test_cursor_uninstall_leaves_hooks_json_without_hooks_key_untouched(
+    tmp_path, monkeypatch
+):
+    import memory_cursor
+
+    home, _, store = isolated(tmp_path, monkeypatch)
+    hooks_file = home / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    hooks_file.write_text('{"version": 1}', encoding="utf-8")
+    assert memory_cursor.wire_hooks(str(store), remove=True) == "unchanged"
+    assert hooks_file.read_text(encoding="utf-8") == '{"version": 1}'
+    assert not (home / ".cursor" / "hooks.json.okfmem-backup").exists()
+
+
+def test_cursor_dry_run_uninstall_keeps_backup(tmp_path, monkeypatch):
+    import memory_cursor
+
+    home, _, store = isolated(tmp_path, monkeypatch)
+    memory_cursor.wire_hooks(str(store))
+    hooks_file = home / ".cursor" / "hooks.json"
+    backup = home / ".cursor" / "hooks.json.okfmem-backup"
+    backup.write_text("{}", encoding="utf-8")
+    before = hooks_file.read_text(encoding="utf-8")
+    assert memory_cursor.wire_hooks(str(store), dry_run=True, remove=True) == (
+        "would remove"
+    )
+    assert backup.is_file()
+    assert hooks_file.read_text(encoding="utf-8") == before

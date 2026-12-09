@@ -120,7 +120,10 @@ def read_hook_payload(args):
         return {}
     try:
         data = json.loads(sys.stdin.read() or "{}")
-        _LAST_HOOK_PAYLOAD = data if isinstance(data, dict) else {}
+        if not isinstance(data, dict) or "cursor_version" in data:
+            _LAST_HOOK_PAYLOAD = {}
+            return {}
+        _LAST_HOOK_PAYLOAD = data
         return _LAST_HOOK_PAYLOAD
     except (ValueError, OSError):
         _LAST_HOOK_PAYLOAD = {}

@@ -566,11 +566,16 @@ other harnesses; `--dry-run` writes nothing.
 
 - Skills: linked into `~/.agents/skills`.
 - Instructions: Cursor has no global instruction file (`CURSOR_CONFIG_DIR`,
-  default `~/.cursor`, holds no user rules file), so automatic recall needs
-  the okfmem `sessionStart` hook.
+  default `~/.cursor`, holds no user rules file), so automatic recall depends
+  on the okfmem `sessionStart` hook.
+- Hooks: `$CURSOR_CONFIG_DIR/hooks.json` (default `~/.cursor/hooks.json`;
+  `sessionStart` runs `okfmem pull` and injects the memory pointer, session id,
+  and any failed-save notice via `additional_context`; `sessionEnd` runs
+  `okfmem consolidate`). User hooks and other events in `hooks.json` are kept.
 - Status: `okfmem status` prints a `Cursor:` line (skills, instructions,
   project state, hooks).
 
-`okfmem uninstall` removes only okfmem's skill links; other skills stay.
+`okfmem uninstall` removes only okfmem's skill links and hook entries; other
+skills and hooks stay.
 
 Gaal renders its skills (`.claude/skills/gaal-*`, `.agents/skills/gaal-*`) from its templates when it dispatches a run, so they are not committed here; `gaal skills render` writes them locally, to read or to run one by hand.
