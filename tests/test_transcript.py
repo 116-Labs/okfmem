@@ -3,11 +3,21 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import time
 
 import pytest
 
+import memory_capture as mc
 import memory_transcript as mt
+
+
+COPILOT_FIXTURE_HOME = Path(__file__).parent / "fixtures" / "copilot"
+COPILOT_SESSION_ID = "11111111-2222-4333-8444-555555555555"
+COPILOT_FIXTURE_EVENTS = (
+    COPILOT_FIXTURE_HOME / "session-state" / COPILOT_SESSION_ID / "events.jsonl"
+)
 
 
 def write_jsonl(path, records, tail=b""):
@@ -207,3 +217,184 @@ def test_ledger_round_trip_corruption_and_uncaptured_filters(tmp_path):
     assert list(ledger.parent.glob("ledger.json.corrupt-*"))
     replacement = json.loads(ledger.read_text())
     assert replacement["entries"] == {} and replacement["catchup_floor"]
+
+
+def test_copilot_identity_prefers_session_start_and_falls_back_to_workspace_yaml(tmp_path):
+    identity = mt.transcript_identity("copilot", COPILOT_FIXTURE_EVENTS)
+    assert identity["harness"] == "copilot"
+    assert identity["session"] == COPILOT_SESSION_ID
+    assert identity["thread"] == COPILOT_SESSION_ID
+    assert identity["cwd"] == "/Users/you/sample-repo"
+    first_line = COPILOT_FIXTURE_EVENTS.read_bytes().splitlines(keepends=True)[0]
+    assert identity["fingerprint"] == hashlib.sha256(first_line).hexdigest()
+
+    # Without session.start, fall back to sibling workspace.yaml (including quoted paths).
+    no_start = tmp_path / "sess-yaml"
+    no_start.mkdir()
+    events = no_start / "events.jsonl"
+    events.write_text(
+        json.dumps({"id": "e1", "type": "user.message", "data": {"content": "hi"}}) + "\n",
+        encoding="utf-8",
+    )
+    (no_start / "workspace.yaml").write_text(
+        'id: sess-yaml\ncwd: "/Users/you/quoted repo"\n',
+        encoding="utf-8",
+    )
+    yaml_id = mt.transcript_identity("copilot", events)
+    assert yaml_id["session"] == "sess-yaml"
+    assert yaml_id["cwd"] == "/Users/you/quoted repo"
+
+    # Without session.start or workspace.yaml, fall back to "unknown".
+    bare = tmp_path / "sess-bare"
+    bare.mkdir()
+    bare_events = bare / "events.jsonl"
+    bare_events.write_text(
+        json.dumps({"id": "e1", "type": "user.message", "data": {"content": "hi"}}) + "\n",
+        encoding="utf-8",
+    )
+    bare_id = mt.transcript_identity("copilot", bare_events)
+    assert bare_id["session"] == "sess-bare"
+    assert bare_id["cwd"] == "unknown"
+
+
+def test_copilot_extract_file_order_dedup_scrub_and_malformed_recovery():
+    turns = list(mt.extract_file("copilot", COPILOT_FIXTURE_EVENTS))
+    assert [(t["role"], t["tool_name"]) for t in turns] == [
+        ("user", None),
+        ("assistant", None),
+        ("tool", "bash"),
+        ("assistant", None),
+        ("assistant", None),
+    ]
+    assert [t["idx"] for t in turns] == [0, 1, 2, 3, 4]
+    assert all(t["harness"] == "copilot" and t["session_id"] == COPILOT_SESSION_ID for t in turns)
+    assert "sk-abcdefghijklmnopqrst" not in turns[0]["text"]
+    assert mt._REDACT in turns[0]["text"]
+    assert turns[1]["text"] == "I will run the test suite now."
+    assert turns[2]["text"] == "pytest -q"
+    assert turns[3]["text"] == "All tests passed (part 1)."
+    assert turns[4]["text"] == "Summary saved (part 2)."
+
+    rendered = mt.render_slice(turns)
+    for excluded in (
+        "DELTA_ONLY_FRAGMENT",
+        "EPHEMERAL_NOISE",
+        "SHELL_OUTPUT_SECRET_BODY",
+        "COMPLETE_TOOL_OUTPUT_BODY",
+        "sk-abcdefghijklmnopqrst",
+    ):
+        assert excluded not in rendered
+
+
+def test_copilot_read_since_honours_offset_cap_bytes_and_upto(tmp_path):
+    raw_lines = COPILOT_FIXTURE_EVENTS.read_bytes().splitlines(keepends=True)
+    # Stop before the tool.execution_start line (index 6): only user + assistant turns appear.
+    upto_before_tool = sum(len(line) for line in raw_lines[:6])
+    bounded, end, _ = mt.read_since("copilot", COPILOT_FIXTURE_EVENTS, 0, 10_000, upto=upto_before_tool)
+    assert end == upto_before_tool
+    assert all(t["role"] != "tool" for t in bounded)
+    assert bounded[0]["role"] == "user"
+    assert any(t["text"] == "I will run the test suite now." for t in bounded)
+
+    # Read from offset across malformed line and tight cap_bytes, leaving partial trailing line unread.
+    sdir = tmp_path / "sess-slice"
+    sdir.mkdir()
+    path = sdir / "events.jsonl"
+    lines = [
+        json.dumps({"id": "e1", "type": "session.start", "data": {"context": {"cwd": "/Users/you/r"}}}),
+        json.dumps({"id": "e2", "type": "user.message", "data": {"content": "first message"}}),
+        "{broken json",
+        json.dumps({"id": "e3", "type": "assistant.message", "data": {"messageId": "m1", "content": "second message"}}),
+        json.dumps({"id": "e4", "type": "tool.execution_start", "data": {"toolName": "bash", "arguments": {"command": "echo hi"}}}),
+    ]
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8") + b'{"id":"partial"')
+    offset, seen = 0, []
+    while True:
+        turns, next_end, _ = mt.read_since("copilot", path, offset, 26)
+        assert len(mt.render_slice(turns).encode("utf-8")) <= 26
+        seen.extend((t["role"], t["text"]) for t in turns)
+        if next_end == offset:
+            break
+        offset = next_end
+    assert seen == [
+        ("user", "first message"),
+        ("assistant", "second message"),
+        ("tool", "echo hi"),
+    ]
+    assert offset < path.stat().st_size
+
+
+def test_copilot_capture_now_and_record_with_fixture(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    store.mkdir()
+    okfmem = Path(mc.__file__).parent / "okfmem"
+    env = {**os.environ, "COPILOT_HOME": str(COPILOT_FIXTURE_HOME)}
+    env.pop("OKFMEM_INTERNAL", None)
+
+    now = subprocess.run(
+        [
+            sys.executable, str(okfmem), "capture", "--now",
+            "--harness", "copilot", "--session", COPILOT_SESSION_ID,
+            "--store", str(store),
+        ],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert now.returncode == 3, (now.stdout, now.stderr)
+    payload = json.loads(now.stdout)
+    assert payload["status"] == "no-runner"
+    assert payload["harness"] == "copilot"
+    assert payload["identity"] is not None
+    assert payload["identity"]["session"] == COPILOT_SESSION_ID
+    assert payload["identity"]["ledger_key"] == f"copilot:{COPILOT_SESSION_ID}"
+    assert payload["upto"] == mc.complete_end(str(COPILOT_FIXTURE_EVENTS))
+    assert not (store / ".okfmem" / "capture" / "jobs").exists()
+
+    rec = subprocess.run(
+        [
+            sys.executable, str(okfmem), "capture", "--record",
+            "--harness", "copilot", "--session", COPILOT_SESSION_ID,
+            "--upto", str(payload["upto"]), "--outcome", "saved",
+            "--store", str(store),
+        ],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert rec.returncode == 0, (rec.stdout, rec.stderr)
+    recorded = json.loads(rec.stdout)
+    assert recorded["ledger_key"] == f"copilot:{COPILOT_SESSION_ID}"
+    entry = mt.ledger_get(str(store), f"copilot:{COPILOT_SESSION_ID}")
+    assert entry is not None and entry["offset"] == payload["upto"]
+
+
+def test_copilot_unknown_ambiguous_and_invalid_session_ids(tmp_path, monkeypatch, capsys):
+    store = tmp_path / "store"
+    store.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(COPILOT_FIXTURE_HOME))
+
+    with pytest.raises(mc.EnqueueError, match="0 copilot transcripts match session missing-id"):
+        mc.find_transcript("copilot", "missing-id")
+
+    with pytest.raises(mc.EnqueueError, match="invalid session id"):
+        mc.find_transcript("copilot", "..")
+
+    # Ambiguous match across two session-state roots gives the existing EnqueueError.
+    r1 = tmp_path / "root1" / "dup-sess"
+    r2 = tmp_path / "root2" / "dup-sess"
+    r1.mkdir(parents=True)
+    r2.mkdir(parents=True)
+    (r1 / "events.jsonl").write_text('{"id":"1","type":"user.message","data":{"content":"a"}}\n', encoding="utf-8")
+    (r2 / "events.jsonl").write_text('{"id":"2","type":"user.message","data":{"content":"b"}}\n', encoding="utf-8")
+    monkeypatch.setattr(mc, "_session_files", lambda h: ([str(r1.parent), str(r2.parent)], "copilot"))
+    with pytest.raises(mc.EnqueueError, match="2 copilot transcripts match session dup-sess"):
+        mc.find_transcript("copilot", "dup-sess")
+
+    # CLI paths report clean EnqueueError messages without tracebacks.
+    monkeypatch.undo()
+    monkeypatch.setenv("COPILOT_HOME", str(COPILOT_FIXTURE_HOME))
+    assert mc.main(["--record", "--harness", "copilot", "--session", "missing-id", "--upto", "10", "--store", str(store)]) == 4
+    err = capsys.readouterr().err
+    assert "0 copilot transcripts match session missing-id" in err
+    assert "Traceback" not in err
+
+    assert mc.main(["--now", "--harness", "copilot", "--session", "missing-id", "--store", str(store)]) == 3
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "no-runner" and out["identity"] is None and out["upto"] is None

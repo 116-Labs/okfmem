@@ -48,12 +48,15 @@ def test_no_skill_asks_whether_to_save():
 def test_save_hands_off_with_focus_store_and_the_harness_session_id():
     commands = _bash_commands(SAVE.read_text(encoding="utf-8"), "okfmem capture --now")
     by_harness = {re.search(r"--harness (\S+)", c).group(1): c for c in commands}
-    assert set(by_harness) == {"claude-code", "codex"}
+    assert set(by_harness) == {"claude-code", "codex", "copilot"}
     assert '--session "${CLAUDE_SESSION_ID}"' in by_harness["claude-code"]
     assert '--session "$CODEX_THREAD_ID"' in by_harness["codex"]
+    assert '--session "$SESSION_ID"' in by_harness["copilot"]
     assert "CLAUDE_SESSION_ID" not in by_harness["codex"]
+    assert "CLAUDE_SESSION_ID" not in by_harness["copilot"]
     assert '--focus "$STORE_PATH/.okfmem/capture/focus-${CLAUDE_SESSION_ID}.md"' in by_harness["claude-code"]
     assert '--focus "$STORE_PATH/.okfmem/capture/focus-$CODEX_THREAD_ID.md"' in by_harness["codex"]
+    assert '--focus "$STORE_PATH/.okfmem/capture/focus-$SESSION_ID.md"' in by_harness["copilot"]
     for cmd in commands:
         assert "--focus " in cmd and '--store "$STORE_PATH"' in cmd and "--trigger manual" in cmd
         assert "--transcript" not in cmd
@@ -97,6 +100,10 @@ def test_save_documents_the_fallback_record_step_and_unknown_identity():
     assert "--upto" in record and "--outcome saved" in record and '--store "$STORE_PATH"' in record
     assert "automatic deduplication unavailable (session identity unknown)" in text
     assert "Codex/AGY" not in text
+    assert "okfmem: this GitHub Copilot CLI session id is <id>" in text
+    exit3 = "\n".join(line for _, h4, line in _lines_with_headings(text)
+                      if h4 and h4.startswith("#### Exit 3"))
+    assert "Copilot" in exit3
 
 
 def test_overview_skill_describes_the_background_flow():
