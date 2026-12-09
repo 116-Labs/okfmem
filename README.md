@@ -578,6 +578,10 @@ other harnesses; `--dry-run` writes nothing.
   `okfmem consolidate`). User hooks and other events in `hooks.json` are kept.
 - Status: `okfmem status` prints a `Cursor:` line (skills, instructions,
   project state, hooks).
+- Search & distill: `okfmem index --cursor-root PATH --store PATH` includes
+  Cursor agent transcripts (default `$CURSOR_DATA_DIR/projects`, else
+  `~/.cursor/projects`); `okfmem search QUERY --harness cursor` filters it, and
+  `okfmem distill` accepts `--cursor-root`.
 
 `okfmem uninstall` removes only okfmem's skill links and hook entries; other
 skills and hooks stay.

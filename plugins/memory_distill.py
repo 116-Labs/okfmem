@@ -69,7 +69,7 @@ _ENGINE_ROOT = _find_engine_root() or _ROOT_DIR
 if _ENGINE_ROOT not in sys.path:
     sys.path.insert(0, _ENGINE_ROOT)
 
-from adapters import agy, claude_code, codex, copilot  # noqa: E402
+from adapters import agy, claude_code, codex, copilot, cursor  # noqa: E402
 try:
     from memory_init import decode_root  # noqa: E402  (FS-probing decoder)
     # The single home for "which files are indexes, which are pages" and for
@@ -310,6 +310,7 @@ def iter_corpus(
     codex_root=codex.DEFAULT_ROOT,
     store=None,
     copilot_root=copilot.DEFAULT_ROOT,
+    cursor_root=cursor.DEFAULT_ROOT,
 ):
     """Yield normalized turns from all adapters (the search corpus, unindexed).
     `project` here filters the HARNESS token, matching the adapters' own filter;
@@ -318,6 +319,7 @@ def iter_corpus(
     yield from agy.iter_turns(agy_path, project=project)
     yield from codex.iter_turns(codex_root, project=project, store=store)
     yield from copilot.iter_turns(copilot_root, project=project, store=store)
+    yield from cursor.iter_turns(cursor_root, project=project, store=store)
 
 
 def _slugify(phrase_tokens):
@@ -443,6 +445,7 @@ def build_report(args):
         codex_root=getattr(args, "codex_root", codex.DEFAULT_ROOT),
         store=store,
         copilot_root=getattr(args, "copilot_root", copilot.DEFAULT_ROOT),
+        cursor_root=getattr(args, "cursor_root", cursor.DEFAULT_ROOT),
     )
     roles = (frozenset(r.strip() for r in args.roles.split(",") if r.strip())
              if args.roles else DEFAULT_ROLES)
@@ -478,6 +481,7 @@ def main():
     p.add_argument("--claude-root", default=claude_code.DEFAULT_ROOT)
     p.add_argument("--codex-root", default=codex.DEFAULT_ROOT)
     p.add_argument("--copilot-root", default=copilot.DEFAULT_ROOT)
+    p.add_argument("--cursor-root", default=cursor.DEFAULT_ROOT)
     p.add_argument("--agy-path", default=agy.DEFAULT_PATH)
 
     # Dispatcher hands us `distill ...`; drop that leading verb token if present.
