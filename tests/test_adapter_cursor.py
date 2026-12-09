@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import memory_init as mi
 from plugins import memory_distill, memory_search
 from plugins.adapters import cursor
 
@@ -12,7 +13,7 @@ SESSION_ID = "6adb0540-cc5b-45a7-b634-29b9d55d2d9b"
 
 
 def _slug_for(path: Path) -> str:
-    return str(path).lstrip("/").replace("/", "-").replace(" ", "-")
+    return mi.encode_root(str(path)).lstrip("-")
 
 
 def _write_cursor_session(
