@@ -37,6 +37,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -406,6 +407,11 @@ def _session_files(harness):
             os.path.expanduser(os.environ.get("COPILOT_HOME") or os.path.join(home, ".copilot"))
         )
         return [os.path.join(copilot_home, "session-state")], "copilot"
+    if harness == "cursor":
+        cursor_data = os.path.abspath(
+            os.path.expanduser(os.environ.get("CURSOR_DATA_DIR") or os.path.join(home, ".cursor"))
+        )
+        return [os.path.join(cursor_data, "projects")], "cursor"
     root = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(home, ".codex"), "sessions")
     return [root], "codex"
 
@@ -439,6 +445,15 @@ def find_transcript(harness, session):
             if os.path.isfile(path) and _session_of(harness, path) == session:
                 seen.add(path)
                 matches.append(path)
+    elif kind == "cursor":
+        for root in roots:
+            for candidate in sorted(Path(root).glob(f"*/agent-transcripts/{session}/{session}.jsonl")):
+                path = os.path.realpath(str(candidate))
+                if path in seen:
+                    continue
+                if os.path.isfile(path) and _session_of(harness, path) == session:
+                    seen.add(path)
+                    matches.append(path)
     else:
         for root in roots:
             for dirpath, _, files in os.walk(root):
@@ -472,7 +487,7 @@ def _project_for(store, cwd):
 
 def resolve_identity(store, harness, session=None, transcript=None, cwd=None):
     """(identity, upto) for a session; project comes from the recorded cwd (#183)."""
-    if harness not in ("claude-code", "codex", "copilot"):
+    if harness not in ("claude-code", "codex", "copilot", "cursor"):
         raise EnqueueError(f"no transcript reader for harness {harness!r}")
     if not transcript:
         if not session:
@@ -2111,7 +2126,7 @@ def _parser():
     ap.add_argument("--project", help="--retry-failed: only this project's jobs")
     ap.add_argument("--catch-up", action="store_true",
                     help="queue Claude Code sessions whose capture never ran")
-    ap.add_argument("--harness", help="claude-code, codex, or copilot (stdin-hook default: claude-code)")
+    ap.add_argument("--harness", help="claude-code, codex, copilot, or cursor (stdin-hook default: claude-code)")
     ap.add_argument("--session", help="session id; its transcript is looked up")
     ap.add_argument("--transcript", help="transcript .jsonl path")
     ap.add_argument("--cwd", help="fallback cwd when the transcript records none")

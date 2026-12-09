@@ -10,6 +10,7 @@ import time
 import pytest
 
 import memory_capture as mc
+import memory_init as mi
 import memory_transcript as mt
 
 
@@ -18,6 +19,10 @@ COPILOT_SESSION_ID = "11111111-2222-4333-8444-555555555555"
 COPILOT_FIXTURE_EVENTS = (
     COPILOT_FIXTURE_HOME / "session-state" / COPILOT_SESSION_ID / "events.jsonl"
 )
+CURSOR_FIXTURE_DIR = Path(__file__).parent / "fixtures" / "cursor"
+CURSOR_INTERACTIVE_FIXTURE = CURSOR_FIXTURE_DIR / "transcript-interactive.jsonl"
+CURSOR_HEADLESS_FIXTURE = CURSOR_FIXTURE_DIR / "transcript-headless.jsonl"
+CURSOR_SESSION_ID = "6adb0540-cc5b-45a7-b634-29b9d55d2d9b"
 
 
 def write_jsonl(path, records, tail=b""):
@@ -398,3 +403,257 @@ def test_copilot_unknown_ambiguous_and_invalid_session_ids(tmp_path, monkeypatch
     assert mc.main(["--now", "--harness", "copilot", "--session", "missing-id", "--store", str(store)]) == 3
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "no-runner" and out["identity"] is None and out["upto"] is None
+
+
+def test_cursor_identity_decodes_projects_slug_with_spaces_and_falls_back_to_unknown(tmp_path):
+    repo = tmp_path / "demo repo"
+    repo.mkdir()
+    slug = mi.encode_root(str(repo)).lstrip("-")
+    transcript = (
+        tmp_path / "cursor-data" / "projects" / slug / "agent-transcripts"
+        / CURSOR_SESSION_ID / f"{CURSOR_SESSION_ID}.jsonl"
+    )
+    transcript.parent.mkdir(parents=True)
+    transcript.write_bytes(CURSOR_INTERACTIVE_FIXTURE.read_bytes())
+
+    identity = mt.transcript_identity("cursor", transcript)
+    assert identity["harness"] == "cursor"
+    assert identity["session"] == CURSOR_SESSION_ID
+    assert identity["thread"] == CURSOR_SESSION_ID
+    assert identity["cwd"] == os.path.normpath(str(repo))
+    first_line = transcript.read_bytes().splitlines(keepends=True)[0]
+    assert identity["fingerprint"] == hashlib.sha256(first_line).hexdigest()
+
+    # Fixture directly under projects/<slug>/<id>.jsonl also decodes the repo path.
+    direct = tmp_path / "direct-data" / "projects" / slug / f"{CURSOR_SESSION_ID}.jsonl"
+    direct.parent.mkdir(parents=True)
+    direct.write_bytes(CURSOR_HEADLESS_FIXTURE.read_bytes())
+    direct_id = mt.transcript_identity("cursor", direct)
+    assert direct_id["session"] == CURSOR_SESSION_ID
+    assert direct_id["cwd"] == os.path.normpath(str(repo))
+
+    # Non-existent decoded path and standalone fixture fall back to "unknown".
+    missing_slug = (
+        tmp_path / "cursor-data" / "projects" / "nonexistent-cursor-slug-xyz"
+        / "agent-transcripts" / CURSOR_SESSION_ID / f"{CURSOR_SESSION_ID}.jsonl"
+    )
+    missing_slug.parent.mkdir(parents=True)
+    missing_slug.write_bytes(CURSOR_HEADLESS_FIXTURE.read_bytes())
+    assert mt.transcript_identity("cursor", missing_slug)["cwd"] == "unknown"
+
+    standalone = mt.transcript_identity("cursor", CURSOR_INTERACTIVE_FIXTURE)
+    assert standalone["session"] == "transcript-interactive"
+    assert standalone["cwd"] == "unknown"
+
+
+def test_cursor_extract_file_interactive_and_headless_fixtures():
+    turns = list(mt.extract_file("cursor", CURSOR_INTERACTIVE_FIXTURE))
+    assert [(t["role"], t["tool_name"]) for t in turns] == [
+        ("user", None),
+        ("assistant", None),
+        ("tool", "Shell"),
+        ("tool", "Read"),
+        ("assistant", None),
+        ("user", None),
+        ("tool", "StrReplace"),
+        ("assistant", None),
+    ]
+    assert [t["idx"] for t in turns] == list(range(8))
+    assert all(t["harness"] == "cursor" and t["session_id"] == "transcript-interactive" for t in turns)
+    assert turns[0]["text"] == "Run the shell command ls in this folder, then read notes.txt and tell me its first line."
+    assert turns[0]["ts"] == "Monday, Dec 7, 2026, 9:35 PM (UTC-8)"
+    assert turns[1]["text"] == "Running `ls`, then reading `notes.txt`."
+    assert turns[2]["text"] == "ls"
+    assert turns[3]["text"] == "/Users/you/demo repo/notes.txt"
+    assert turns[4]["text"] == "Folder has `app.py` and `notes.txt`.\n\nFirst line of `notes.txt`: **alpha**"
+    assert turns[5]["text"] == "Now edit notes.txt: change the line beta to gamma. Nothing else."
+    assert turns[5]["ts"] == "Monday, Dec 7, 2026, 9:36 PM (UTC-8)"
+    assert turns[6]["text"] == "/Users/you/demo repo/notes.txt"
+    assert turns[7]["text"] == "Done. `beta` → `gamma`."
+    assert len(turns) == len({(t["role"], t["tool_name"], t["text"]) for t in turns})
+    rendered = mt.render_slice(turns)
+    assert "<user_query>" not in rendered and "<timestamp>" not in rendered and "turn_ended" not in rendered
+
+    headless = list(mt.extract_file("cursor", CURSOR_HEADLESS_FIXTURE))
+    assert [(t["role"], t["tool_name"], t["text"]) for t in headless] == [
+        ("user", None, "say hi"),
+        ("assistant", None, "Hi."),
+    ]
+    assert [t["idx"] for t in headless] == [0, 1]
+
+
+def test_cursor_scrubs_secrets_skips_malformed_and_tool_results(tmp_path):
+    path = tmp_path / f"{CURSOR_SESSION_ID}.jsonl"
+    secret = "sk-abcdefghijklmnopqrst"
+    lines = [
+        json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": f"<timestamp>Monday</timestamp>\n<user_query>\nUse key {secret} here\n</user_query>"}]}}),
+        "{broken json line",
+        json.dumps({"role": "user", "message": {"content": [{"type": "tool_result", "content": "TOOL_RESULT_SECRET_BODY"}]}}),
+        json.dumps({"role": "tool", "message": {"content": [{"type": "text", "text": "TOP_LEVEL_TOOL_RESULT"}]}}),
+        json.dumps({"role": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Shell", "input": {"command": f"curl -H 'Authorization: Bearer {secret}'"}},
+            {"type": "text", "text": "after malformed"},
+        ]}}),
+        json.dumps({"type": "turn_ended", "status": "success"}),
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    turns = list(mt.extract_file("cursor", path))
+    assert [(t["role"], t["tool_name"]) for t in turns] == [
+        ("user", None),
+        ("tool", "Shell"),
+        ("assistant", None),
+    ]
+    assert [t["idx"] for t in turns] == [0, 1, 2]
+    assert mt._REDACT in turns[0]["text"]
+    assert turns[2]["text"] == "after malformed"
+    rendered = mt.render_slice(turns)
+    assert secret not in rendered
+    assert "TOOL_RESULT_SECRET_BODY" not in rendered
+    assert "TOP_LEVEL_TOOL_RESULT" not in rendered
+
+
+def test_cursor_read_since_honours_offset_cap_bytes_and_upto(tmp_path):
+    raw_lines = CURSOR_INTERACTIVE_FIXTURE.read_bytes().splitlines(keepends=True)
+    upto_first_three = sum(len(line) for line in raw_lines[:3])
+    bounded, end, _ = mt.read_since("cursor", CURSOR_INTERACTIVE_FIXTURE, 0, 10_000, upto=upto_first_three)
+    assert end == upto_first_three
+    assert [(t["role"], t["tool_name"]) for t in bounded] == [
+        ("user", None),
+        ("assistant", None),
+        ("tool", "Shell"),
+        ("tool", "Read"),
+        ("assistant", None),
+    ]
+    rest, rest_end, _ = mt.read_since("cursor", CURSOR_INTERACTIVE_FIXTURE, end, 10_000)
+    assert rest_end == sum(len(line) for line in raw_lines)
+    assert [(t["role"], t["tool_name"]) for t in rest] == [
+        ("user", None),
+        ("tool", "StrReplace"),
+        ("assistant", None),
+    ]
+
+    path = tmp_path / "slice.jsonl"
+    lines = [
+        json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nfirst msg\n</user_query>"}]}}),
+        "{broken json",
+        json.dumps({"role": "assistant", "message": {"content": [{"type": "text", "text": "second msg"}]}}),
+        json.dumps({"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Shell", "input": {"command": "echo hi"}}]}}),
+    ]
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8") + b'{"role":"user"')
+    offset, seen = 0, []
+    while True:
+        turns, next_end, _ = mt.read_since("cursor", path, offset, 26)
+        assert len(mt.render_slice(turns).encode("utf-8")) <= 26
+        seen.extend((t["role"], t["text"]) for t in turns)
+        if next_end == offset:
+            break
+        offset = next_end
+    assert seen == [
+        ("user", "first msg"),
+        ("assistant", "second msg"),
+        ("tool", "echo hi"),
+    ]
+    assert offset < path.stat().st_size
+
+
+def test_cursor_capture_now_and_record_with_fixture_tree(tmp_path):
+    store = tmp_path / "store"
+    store.mkdir()
+    repo = tmp_path / "demo repo"
+    repo.mkdir()
+    cursor_data = tmp_path / "cursor-data"
+    slug = mi.encode_root(str(repo)).lstrip("-")
+    transcript = (
+        cursor_data / "projects" / slug / "agent-transcripts"
+        / CURSOR_SESSION_ID / f"{CURSOR_SESSION_ID}.jsonl"
+    )
+    transcript.parent.mkdir(parents=True)
+    transcript.write_bytes(CURSOR_INTERACTIVE_FIXTURE.read_bytes())
+
+    okfmem = Path(mc.__file__).parent / "okfmem"
+    env = {**os.environ, "CURSOR_DATA_DIR": str(cursor_data)}
+    env.pop("OKFMEM_INTERNAL", None)
+
+    now = subprocess.run(
+        [
+            sys.executable, str(okfmem), "capture", "--now",
+            "--harness", "cursor", "--session", CURSOR_SESSION_ID,
+            "--store", str(store),
+        ],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert now.returncode == 3, (now.stdout, now.stderr)
+    payload = json.loads(now.stdout)
+    assert payload["status"] == "no-runner"
+    assert payload["harness"] == "cursor"
+    assert payload["identity"] is not None
+    assert payload["identity"]["session"] == CURSOR_SESSION_ID
+    assert payload["identity"]["cwd"] == os.path.normpath(str(repo))
+    assert payload["identity"]["ledger_key"] == f"cursor:{CURSOR_SESSION_ID}"
+    assert payload["upto"] == mc.complete_end(str(transcript))
+    assert not (store / ".okfmem" / "capture" / "jobs").exists()
+
+    rec = subprocess.run(
+        [
+            sys.executable, str(okfmem), "capture", "--record",
+            "--harness", "cursor", "--session", CURSOR_SESSION_ID,
+            "--upto", str(payload["upto"]), "--outcome", "saved",
+            "--store", str(store),
+        ],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert rec.returncode == 0, (rec.stdout, rec.stderr)
+    recorded = json.loads(rec.stdout)
+    assert recorded["ledger_key"] == f"cursor:{CURSOR_SESSION_ID}"
+    entry = mt.ledger_get(str(store), f"cursor:{CURSOR_SESSION_ID}")
+    assert entry is not None and entry["offset"] == payload["upto"]
+
+
+def test_cursor_find_transcript_missing_ambiguous_invalid_and_no_walk(tmp_path, monkeypatch, capsys):
+    store = tmp_path / "store"
+    store.mkdir()
+    cursor_data = tmp_path / "cursor-data"
+    transcript = (
+        cursor_data / "projects" / "slug-a" / "agent-transcripts"
+        / CURSOR_SESSION_ID / f"{CURSOR_SESSION_ID}.jsonl"
+    )
+    transcript.parent.mkdir(parents=True)
+    transcript.write_bytes(CURSOR_HEADLESS_FIXTURE.read_bytes())
+    monkeypatch.setenv("CURSOR_DATA_DIR", str(cursor_data))
+
+    def forbid_walk(*_a, **_kw):
+        raise AssertionError("cursor find_transcript must not call os.walk")
+
+    monkeypatch.setattr(mc.os, "walk", forbid_walk)
+    assert mc.find_transcript("cursor", CURSOR_SESSION_ID) == os.path.realpath(str(transcript))
+
+    with pytest.raises(mc.EnqueueError, match="0 cursor transcripts match session missing-id"):
+        mc.find_transcript("cursor", "missing-id")
+
+    with pytest.raises(mc.EnqueueError, match="invalid session id"):
+        mc.find_transcript("cursor", "..")
+
+    dup = (
+        cursor_data / "projects" / "slug-b" / "agent-transcripts"
+        / CURSOR_SESSION_ID / f"{CURSOR_SESSION_ID}.jsonl"
+    )
+    dup.parent.mkdir(parents=True)
+    dup.write_bytes(CURSOR_HEADLESS_FIXTURE.read_bytes())
+    with pytest.raises(mc.EnqueueError, match=f"2 cursor transcripts match session {CURSOR_SESSION_ID}"):
+        mc.find_transcript("cursor", CURSOR_SESSION_ID)
+
+    assert mc.main(["--record", "--harness", "cursor", "--session", "missing-id", "--upto", "10", "--store", str(store)]) == 4
+    err = capsys.readouterr().err
+    assert "0 cursor transcripts match session missing-id" in err
+    assert "Traceback" not in err
+
+    assert mc.main(["--now", "--harness", "cursor", "--session", "missing-id", "--store", str(store)]) == 3
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "no-runner" and out["identity"] is None and out["upto"] is None
+
+    # Empty CURSOR_DATA_DIR falls back to ~/.cursor/projects rather than cwd.
+    monkeypatch.setenv("CURSOR_DATA_DIR", "")
+    roots, kind = mc._session_files("cursor")
+    assert kind == "cursor"
+    assert roots == [os.path.abspath(os.path.join(os.path.expanduser("~"), ".cursor", "projects"))]
