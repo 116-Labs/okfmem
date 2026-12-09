@@ -20,8 +20,8 @@ _SESSION_HOME = tempfile.mkdtemp(prefix="okfmem-test-home-")
 atexit.register(shutil.rmtree, _SESSION_HOME, ignore_errors=True)
 os.environ["HOME"] = _SESSION_HOME
 os.environ["USERPROFILE"] = _SESSION_HOME
-for _var in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "OKFMEM_STORE", "OKFMEM_CACHE",
-             "XDG_CACHE_HOME"):
+for _var in ("CODEX_HOME", "COPILOT_HOME", "CLAUDE_CONFIG_DIR", "OKFMEM_STORE",
+             "OKFMEM_CACHE", "XDG_CACHE_HOME"):
     os.environ.pop(_var, None)
 
 _XDIST_MISSING = False

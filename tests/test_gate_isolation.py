@@ -14,8 +14,9 @@ import memory_distill as md  # noqa: E402
 
 def test_import_time_source_roots_resolve_into_the_empty_test_home():
     home = os.path.normcase(os.path.realpath(conftest._SESSION_HOME))
-    for root in (md.codex.DEFAULT_ROOT, md.claude_code.DEFAULT_ROOT,
-                 md.agy.DEFAULT_PATH, md.DEFAULT_STORE):
+    for root in (md.codex.DEFAULT_ROOT, md.copilot.DEFAULT_ROOT,
+                 md.claude_code.DEFAULT_ROOT, md.agy.DEFAULT_PATH,
+                 md.DEFAULT_STORE):
         assert os.path.normcase(os.path.realpath(root)).startswith(home + os.sep), root
 
 
