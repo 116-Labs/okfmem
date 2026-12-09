@@ -601,3 +601,31 @@ def test_unreadable_claude_transcript_is_skipped_on_index_and_distill(
     )
     memory_distill.main()
     assert "okfmem distill" in capsys.readouterr().out
+
+
+def test_unreadable_claude_project_dir_or_root_is_skipped_by_iter_turns(
+    tmp_path, monkeypatch
+):
+    adapter = memory_search.claude_code
+    root = tmp_path / "claude"
+    _write_claude_transcript(
+        root / "-tmp-locked" / "s.jsonl", "cl-locked", str(tmp_path), "lockedproj text"
+    )
+    _write_claude_transcript(
+        root / "-tmp-open" / "s.jsonl", "cl-open", str(tmp_path), "readableproj text"
+    )
+    real_listdir = adapter.os.listdir
+    locked_paths = {str(root / "-tmp-locked")}
+
+    def fake_listdir(path="."):
+        if str(path) in locked_paths:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_listdir(path)
+
+    monkeypatch.setattr(adapter.os, "listdir", fake_listdir)
+    texts = [t["text"] for t in adapter.iter_turns(str(root))]
+    assert any("readableproj" in t for t in texts)
+    assert not any("lockedproj" in t for t in texts)
+
+    locked_paths.add(str(root))
+    assert list(adapter.iter_turns(str(root))) == []
