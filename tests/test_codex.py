@@ -1,11 +1,14 @@
 import json
+import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 import memory_codex as mc
 import memory_init as mi
+from plugins import memory_distill, memory_search
 from plugins.adapters import codex
 
 pytestmark = pytest.mark.os_real
@@ -417,3 +420,212 @@ def test_link_skills_retires_managed_okfmem_reindex_entries(tmp_path, monkeypatc
     (real / "SKILL.md").write_text("mine")
     mi.link_skills(False)
     assert (real / "SKILL.md").read_text() == "mine"
+
+
+def _write_codex_rollout(path: Path, session_id: str, cwd: str, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        {"type": "session_meta", "payload": {"id": session_id, "cwd": cwd}},
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+            },
+        },
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+
+def _write_claude_transcript(path: Path, session_id: str, cwd: str, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "type": "user",
+        "sessionId": session_id,
+        "cwd": cwd,
+        "message": {"role": "user", "content": text},
+    }
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+
+def test_unreadable_codex_rollout_is_skipped_on_index_and_distill(
+    tmp_path, monkeypatch, capsys
+):
+    db = tmp_path / "sessions.db"
+    store = tmp_path / "store"
+    store.mkdir()
+    root = tmp_path / "codex"
+    locked = root / "2026" / "locked.jsonl"
+    _write_codex_rollout(locked, "cx-locked", str(tmp_path), "lockedcodex text")
+    _write_codex_rollout(
+        root / "2026" / "open.jsonl", "cx-open", str(tmp_path), "readablecodex text"
+    )
+
+    real_extract = memory_search.codex._extract_file
+
+    def fake_extract(harness, path):
+        if Path(path).name == "locked.jsonl":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_extract(harness, path)
+
+    monkeypatch.setattr(memory_search.codex, "_extract_file", fake_extract)
+    assert list(memory_search.codex.extract_file(locked)) == []
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "okfmem search",
+            "index",
+            "--codex-root",
+            str(root),
+            "--claude-root",
+            str(tmp_path / "none"),
+            "--agy-path",
+            str(tmp_path / "none"),
+            "--copilot-root",
+            str(tmp_path / "none"),
+            "--store",
+            str(store),
+            "--db",
+            str(db),
+        ],
+    )
+    memory_search.main()
+    captured = capsys.readouterr()
+    assert "indexed 1 turns" in captured.out
+
+    con = sqlite3.connect(db)
+    texts = [t for (t,) in con.execute("SELECT text FROM turns").fetchall()]
+    con.close()
+    assert any("readablecodex" in t for t in texts)
+    assert not any("lockedcodex" in t for t in texts)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "okfmem distill",
+            "--store",
+            str(store),
+            "--codex-root",
+            str(root),
+            "--claude-root",
+            str(tmp_path / "none"),
+            "--copilot-root",
+            str(tmp_path / "none"),
+            "--agy-path",
+            str(tmp_path / "none"),
+            "--min-sessions",
+            "1",
+            "--all-projects",
+        ],
+    )
+    memory_distill.main()
+    assert "okfmem distill" in capsys.readouterr().out
+
+
+def test_unreadable_claude_transcript_is_skipped_on_index_and_distill(
+    tmp_path, monkeypatch, capsys
+):
+    db = tmp_path / "sessions.db"
+    store = tmp_path / "store"
+    store.mkdir()
+    root = tmp_path / "claude"
+    locked = root / "-tmp-proj" / "locked.jsonl"
+    _write_claude_transcript(locked, "cl-locked", str(tmp_path), "lockedclaude text")
+    _write_claude_transcript(
+        root / "-tmp-proj" / "open.jsonl", "cl-open", str(tmp_path), "readableclaude text"
+    )
+
+    real_extract = memory_search.claude_code._extract_file
+
+    def fake_extract(harness, path):
+        if Path(path).name == "locked.jsonl":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_extract(harness, path)
+
+    monkeypatch.setattr(memory_search.claude_code, "_extract_file", fake_extract)
+    assert list(memory_search.claude_code.extract_file(locked)) == []
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "okfmem search",
+            "index",
+            "--claude-root",
+            str(root),
+            "--codex-root",
+            str(tmp_path / "none"),
+            "--agy-path",
+            str(tmp_path / "none"),
+            "--copilot-root",
+            str(tmp_path / "none"),
+            "--store",
+            str(store),
+            "--db",
+            str(db),
+        ],
+    )
+    memory_search.main()
+    captured = capsys.readouterr()
+    assert "indexed 1 turns" in captured.out
+
+    con = sqlite3.connect(db)
+    texts = [t for (t,) in con.execute("SELECT text FROM turns").fetchall()]
+    con.close()
+    assert any("readableclaude" in t for t in texts)
+    assert not any("lockedclaude" in t for t in texts)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "okfmem distill",
+            "--store",
+            str(store),
+            "--claude-root",
+            str(root),
+            "--codex-root",
+            str(tmp_path / "none"),
+            "--copilot-root",
+            str(tmp_path / "none"),
+            "--agy-path",
+            str(tmp_path / "none"),
+            "--min-sessions",
+            "1",
+            "--all-projects",
+        ],
+    )
+    memory_distill.main()
+    assert "okfmem distill" in capsys.readouterr().out
+
+
+def test_unreadable_claude_project_dir_or_root_is_skipped_by_iter_turns(
+    tmp_path, monkeypatch
+):
+    adapter = memory_search.claude_code
+    root = tmp_path / "claude"
+    _write_claude_transcript(
+        root / "-tmp-locked" / "s.jsonl", "cl-locked", str(tmp_path), "lockedproj text"
+    )
+    _write_claude_transcript(
+        root / "-tmp-open" / "s.jsonl", "cl-open", str(tmp_path), "readableproj text"
+    )
+    real_listdir = adapter.os.listdir
+    locked_paths = {str(root / "-tmp-locked")}
+
+    def fake_listdir(path="."):
+        if str(path) in locked_paths:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_listdir(path)
+
+    monkeypatch.setattr(adapter.os, "listdir", fake_listdir)
+    texts = [t["text"] for t in adapter.iter_turns(str(root))]
+    assert any("readableproj" in t for t in texts)
+    assert not any("lockedproj" in t for t in texts)
+
+    locked_paths.add(str(root))
+    assert list(adapter.iter_turns(str(root))) == []

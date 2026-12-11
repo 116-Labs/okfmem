@@ -32,8 +32,11 @@ def extract_file(path):
     # Search and distill key Claude turns by the encoded dir name, not the cwd
     # core carries (`store_project_for` decodes it; an absolute path maps to None).
     project = _project_from_path(path)
-    for turn in _extract_file(HARNESS, path):
-        yield {**turn, "project": project}
+    try:
+        for turn in _extract_file(HARNESS, path):
+            yield {**turn, "project": project}
+    except OSError:
+        return
 
 
 def iter_turns(root=DEFAULT_ROOT, project=None):
@@ -41,12 +44,20 @@ def iter_turns(root=DEFAULT_ROOT, project=None):
     root = os.path.expanduser(root)
     if not os.path.isdir(root):
         return
-    for proj in sorted(os.listdir(root)):
+    try:
+        projects = sorted(os.listdir(root))
+    except OSError:
+        return
+    for proj in projects:
         if project and proj != project:
             continue
         pdir = os.path.join(root, proj)
         if not os.path.isdir(pdir):
             continue
-        for fn in sorted(os.listdir(pdir)):
+        try:
+            files = sorted(os.listdir(pdir))
+        except OSError:
+            continue
+        for fn in files:
             if fn.endswith(".jsonl"):
                 yield from extract_file(os.path.join(pdir, fn))
