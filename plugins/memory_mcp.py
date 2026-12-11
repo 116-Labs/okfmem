@@ -41,7 +41,7 @@ from memory_frontmatter import (  # noqa: E402
 )
 
 DEFAULT_STORE = os.environ.get("OKFMEM_STORE", os.path.expanduser("~/okfmem-store"))
-PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 IDENTITY_TIMEOUT = 10
 REQUEST_TIMEOUT = 30
 MAX_BODY = 1_000_000
@@ -395,7 +395,7 @@ def token_claims(token):
 
 
 class Access:
-    """Verdicts: (200, email), (401, None) or (503, None). Never a pass on doubt."""
+    """Verdicts: (200, email), (401, None), (403, None) or (503, None). Never a pass on doubt."""
 
     def __init__(self, team, aud, emails, fetch=fetch_identity, clock=time.time):
         self.team, self.aud = team, aud
@@ -430,8 +430,10 @@ class Access:
         if status >= 500:
             return 503, None
         email = ident.get("email") if status == 200 and isinstance(ident, dict) else None
-        if not isinstance(email, str) or email.lower() not in self.emails:
+        if not isinstance(email, str) or not email.strip():
             return 401, None
+        if email.lower() not in self.emails:
+            return 403, None
         with self._lock:
             for k in [k for k, v in self._cache.items() if v[1] <= now]:
                 del self._cache[k]
@@ -448,21 +450,23 @@ def make_http_server(store, scope, access, host, port):
     class Handler(BaseHTTPRequestHandler):
         timeout = REQUEST_TIMEOUT
 
-        def _send(self, code, body=b"", ctype="application/json"):
+        def _send(self, code, body=b"", ctype="application/json", headers=()):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            for k, v in headers:
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def _refuse(self, code, body=b""):
+        def _refuse(self, code, body=b"", headers=()):
             # Windows resets a socket closed over unread bytes, so the client would
             # see the reset instead of this status: drain the body first.
             length = self._length()
             if 0 < length <= MAX_BODY:
                 self.rfile.read(length)
             self.close_connection = True
-            self._send(code, body)
+            self._send(code, body, headers=headers)
 
         def _length(self):
             try:
@@ -475,7 +479,7 @@ def make_http_server(store, scope, access, host, port):
                 return self._refuse(404)
             code, email = access.check(self.headers.get("Cf-Access-Jwt-Assertion"))
             if code != 200:
-                msg = "unauthorized" if code == 401 else "access check unavailable"
+                msg = {401: "unauthorized", 403: "forbidden"}.get(code, "access check unavailable")
                 return self._refuse(code, json.dumps({"error": msg}).encode())
             length = self._length()
             if not 0 < length <= MAX_BODY:
@@ -486,7 +490,10 @@ def make_http_server(store, scope, access, host, port):
             self._send(200, json.dumps(resp).encode())
 
         def do_GET(self):
-            self._send(405, b'{"error": "POST /mcp only"}')
+            self._send(405, b'{"error": "POST /mcp only"}', headers=(("Allow", "POST"),))
+
+        def do_DELETE(self):
+            self._refuse(405, b'{"error": "POST /mcp only"}', headers=(("Allow", "POST"),))
 
         def log_message(self, *args):
             pass

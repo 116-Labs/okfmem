@@ -92,8 +92,10 @@ def test_initialize_answers_a_supported_protocol_version():
         msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                "params": {"protocolVersion": version}}
         return mm.handle_message("", mm.LOCAL, msg)["result"]["protocolVersion"]
+    assert init("2025-11-25") == "2025-11-25"
     assert init("2024-11-05") == "2024-11-05"
     assert init("1999-01-01") == mm.PROTOCOL_VERSIONS[0]
+    assert mm.PROTOCOL_VERSIONS[0] == "2025-11-25"
 
 
 def test_tool_crash_is_an_internal_error_and_stdio_keeps_serving(store, monkeypatch):
@@ -404,10 +406,24 @@ def test_access_claim_failures_are_401_even_when_identity_is_200(tok):
     assert f.calls == 0
 
 
-def test_access_email_outside_allowlist_or_rejected_is_401():
-    assert access(Fetch((200, {"email": "x@example.com"}))).check(jwt()) == (401, None)
-    assert access(Fetch((403, None))).check(jwt()) == (401, None)
-    assert access(Fetch((200, None))).check(jwt()) == (401, None)
+def test_access_email_outside_allowlist_is_403_and_not_cached():
+    f = Fetch((200, {"email": "x@example.com"}))
+    a = access(f)
+    assert a.check(jwt()) == (403, None)
+    assert a.check(jwt()) == (403, None)
+    assert f.calls == 2
+
+
+@pytest.mark.parametrize("res", [
+    (403, None),
+    (200, None),
+    (200, {}),
+    (200, {"email": ""}),
+    (200, {"email": "   "}),
+    (200, {"email": None}),
+])
+def test_access_rejected_or_missing_email_is_401(res):
+    assert access(Fetch(res)).check(jwt()) == (401, None)
 
 
 def test_access_unreachable_is_503_and_not_cached():
@@ -494,8 +510,24 @@ def test_http_without_or_with_bad_token_is_401_and_runs_no_tool(http, monkeypatc
     ran = []
     monkeypatch.setitem(mm.TOOLS, "find", (lambda *a: ran.append(1), "", {}, []))
     assert post(url, FIND)[0] == 401
+    assert post(url, FIND, "garbage")[0] == 401
+    assert post(url, FIND, jwt(exp=NOW - 1))[0] == 401
     f.result = (401, None)
     assert post(url, FIND, jwt())[0] == 401
+    f.result = (200, {})
+    assert post(url, FIND, jwt())[0] == 401
+    assert ran == []
+
+
+def test_http_email_outside_allowlist_is_403_and_runs_no_tool(http, monkeypatch):
+    f, url = http
+    ran = []
+    monkeypatch.setitem(mm.TOOLS, "find", (lambda *a: ran.append(1), "", {}, []))
+    f.result = (200, {"email": "other@example.com"})
+    code, body = post(url, FIND, jwt())
+    assert code == 403
+    data = json.loads(body)
+    assert data["error"] and data["error"] != "access check unavailable"
     assert ran == []
 
 
@@ -507,19 +539,26 @@ def test_http_valid_token_serves_scoped_find(http):
     assert [r["slug"] for r in json.loads(text)] == ["gaal-a"]
 
 
-def test_http_unreachable_is_503(http):
+def test_http_unreachable_or_5xx_is_503(http):
     f, url = http
     f.result = mm.AccessUnavailable("down")
-    assert post(url, FIND, jwt())[0] == 503
+    code, body = post(url, FIND, jwt())
+    assert code == 503 and json.loads(body) == {"error": "access check unavailable"}
+    f.result = (502, None)
+    code, body = post(url, FIND, jwt())
+    assert code == 503 and json.loads(body) == {"error": "access check unavailable"}
 
 
-def test_http_notification_is_202_and_get_is_405(http):
+def test_http_notification_is_202_and_get_and_delete_are_405(http):
     _, url = http
     note = {"jsonrpc": "2.0", "method": "notifications/initialized"}
     assert post(url, note, jwt())[0] == 202
-    with pytest.raises(urllib.error.HTTPError) as e:
-        urllib.request.urlopen(url, timeout=10)
-    assert e.value.code == 405
+    for method in ("GET", "DELETE"):
+        req = urllib.request.Request(url, method=method)
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=10)
+        assert e.value.code == 405
+        assert e.value.headers.get("Allow") == "POST"
 
 
 # ---------------------------------------------------------------------------
