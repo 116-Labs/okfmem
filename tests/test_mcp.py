@@ -561,6 +561,19 @@ def test_http_notification_is_202_and_get_and_delete_are_405(http):
         assert e.value.headers.get("Allow") == "POST"
 
 
+def test_http_get_and_delete_off_mcp_are_404_without_allow(http):
+    _, url = http
+    base = url[: -len("/mcp")]
+    for path in ("/mcp/", "/missing"):
+        assert post(base + path, FIND, jwt())[0] == 404
+        for method in ("GET", "DELETE"):
+            req = urllib.request.Request(base + path, method=method)
+            with pytest.raises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req, timeout=10)
+            assert e.value.code == 404
+            assert e.value.headers.get("Allow") is None
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------

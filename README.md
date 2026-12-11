@@ -400,9 +400,9 @@ Remote MCP clients sign in over OAuth without any OAuth endpoints in `okfmem`: C
 
 Connect a client to `https://<host>/mcp`:
 
-- **Claude Code:**
+- **Claude Code:** pin the OAuth callback port so it matches a redirect URI Access allows, and add `http://localhost:PORT/callback` (here `http://localhost:8080/callback`) to **Allowed redirect URIs**. Without `--callback-port`, Claude Code picks a random port that the allowlist does not hold.
   ```bash
-  claude mcp add --transport http <name> https://<host>/mcp
+  claude mcp add --transport http --callback-port 8080 <name> https://<host>/mcp
   ```
 - **Claude.ai:** add a custom connector with URL `https://<host>/mcp`.
 

@@ -490,9 +490,13 @@ def make_http_server(store, scope, access, host, port):
             self._send(200, json.dumps(resp).encode())
 
         def do_GET(self):
+            if self.path != "/mcp":
+                return self._send(404)
             self._send(405, b'{"error": "POST /mcp only"}', headers=(("Allow", "POST"),))
 
         def do_DELETE(self):
+            if self.path != "/mcp":
+                return self._refuse(404)
             self._refuse(405, b'{"error": "POST /mcp only"}', headers=(("Allow", "POST"),))
 
         def log_message(self, *args):
