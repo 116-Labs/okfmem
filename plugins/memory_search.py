@@ -24,7 +24,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from adapters import agy, claude_code, codex, copilot  # noqa: E402
+from adapters import agy, claude_code, codex, copilot, cursor  # noqa: E402
 
 DEFAULT_DB = os.environ.get("OKFMEM_CACHE") or os.path.expanduser("~/.cache/okfmem/sessions.db")
 
@@ -51,11 +51,13 @@ def _all_turns(
     codex_root=codex.DEFAULT_ROOT,
     store=None,
     copilot_root=copilot.DEFAULT_ROOT,
+    cursor_root=cursor.DEFAULT_ROOT,
 ):
     yield from claude_code.iter_turns(claude_root)
     yield from agy.iter_turns(agy_path)
     yield from codex.iter_turns(codex_root, store=store)
     yield from copilot.iter_turns(copilot_root, store=store)
+    yield from cursor.iter_turns(cursor_root, store=store)
 
 
 def cmd_index(args):
@@ -73,6 +75,7 @@ def cmd_index(args):
             getattr(args, "codex_root", codex.DEFAULT_ROOT),
             getattr(args, "store", None),
             getattr(args, "copilot_root", copilot.DEFAULT_ROOT),
+            getattr(args, "cursor_root", cursor.DEFAULT_ROOT),
         ):
             con.execute(
                 "INSERT INTO turns (harness,project,session_id,ts,idx,role,text,tool_name) "
@@ -130,6 +133,7 @@ def main():
     pi.add_argument("--agy-path", default=agy.DEFAULT_PATH)
     pi.add_argument("--codex-root", default=codex.DEFAULT_ROOT)
     pi.add_argument("--copilot-root", default=copilot.DEFAULT_ROOT)
+    pi.add_argument("--cursor-root", default=cursor.DEFAULT_ROOT)
     pi.add_argument("--store", default=os.environ.get("OKFMEM_STORE", os.path.expanduser("~/okfmem-store")))
     pi.add_argument("--db", default=DEFAULT_DB)
     pi.set_defaults(func=cmd_index)
@@ -137,7 +141,7 @@ def main():
     ps = sub.add_parser("search", help="query the index")
     ps.add_argument("query", help="FTS5 MATCH expression")
     ps.add_argument("--limit", type=int, default=20)
-    ps.add_argument("--harness", help="filter: claude-code | agy | codex | copilot")
+    ps.add_argument("--harness", help="filter: claude-code | agy | codex | copilot | cursor")
     ps.add_argument("--project", help="filter: project id")
     ps.add_argument("--db", default=DEFAULT_DB)
     ps.set_defaults(func=cmd_search)
