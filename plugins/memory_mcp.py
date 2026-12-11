@@ -326,12 +326,13 @@ def _is_stateless(method, params, headers):
         return False
     if method == "server/discover":
         return True
+    # Either the body's `_meta` or the HTTP header naming a newer revision makes the request
+    # stateless, so a header cannot ride past its validation on an older `_meta` version.
     meta = params.get("_meta")
-    if isinstance(meta, dict) and META_VERSION in meta:
-        named = meta[META_VERSION]
-    else:
-        named = headers.get("MCP-Protocol-Version") if headers is not None else None
-    return named is not None and named not in PROTOCOL_VERSIONS
+    named = [meta.get(META_VERSION)] if isinstance(meta, dict) else []
+    if headers is not None:
+        named.append(headers.get("MCP-Protocol-Version"))
+    return any(v is not None and v not in PROTOCOL_VERSIONS for v in named)
 
 
 def _header_value(headers, name):
@@ -365,15 +366,15 @@ def _dispatch_stateless(store, scope, method, rid, params, caller, headers):
     version = meta.get(META_VERSION)
     if not isinstance(version, str):
         return 400, _rpc_error(rid, -32602, f"_meta needs {META_VERSION}")
+    if headers is not None:
+        mismatch = _header_mismatch(headers, version, method, params)
+        if mismatch:
+            return 400, _rpc_error(rid, -32020, mismatch)
     if version not in STATELESS_VERSIONS:
         data = {"supported": list(SUPPORTED_VERSIONS), "requested": version}
         return 400, _rpc_error(rid, -32022, "Unsupported protocol version", data)
     if not isinstance(meta.get(META_CAPS), dict):
         return 400, _rpc_error(rid, -32602, f"_meta needs {META_CAPS}")
-    if headers is not None:
-        mismatch = _header_mismatch(headers, version, method, params)
-        if mismatch:
-            return 400, _rpc_error(rid, -32020, mismatch)
     cache = {"ttlMs": LIST_TTL_MS, "cacheScope": "private"}
     if method == "server/discover":
         result = {"supportedVersions": list(SUPPORTED_VERSIONS),

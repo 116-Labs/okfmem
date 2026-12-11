@@ -676,6 +676,19 @@ def test_http_stateless_header_mismatch_is_400_and_runs_no_tool(http, monkeypatc
     assert ran == []
 
 
+@pytest.mark.parametrize("meta_version", ["2025-11-25", None])
+def test_http_stateless_header_cannot_ride_past_an_older_meta_version(http, monkeypatch, meta_version):
+    _, url = http
+    ran = []
+    monkeypatch.setitem(mm.TOOLS, "find", (lambda *a: ran.append(1), "", {}, []))
+    msg = modern("tools/call", version=meta_version, name="find", arguments={"terms": ["watch"]})
+    headers = {"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/list"}
+    code, body = post(url, msg, jwt(), headers)
+    assert code == 400 and ran == []
+    if meta_version is not None:
+        assert json.loads(body)["error"]["code"] == -32020
+
+
 def test_http_stateless_bad_version_or_meta_is_400_and_unknown_method_is_404(http):
     _, url = http
     old = stateless_headers("tools/list", version="2099-01-01")
