@@ -6,6 +6,9 @@
                      --allow-email EMAIL... --read-label LABEL... [--read-type-user]
                      [--bind-any] [--store PATH]
 
+MCP 2026-07-28 is served statelessly (`server/discover`, the version in each request's
+`_meta`); 2024-11-05 to 2025-11-25 go through `initialize`.
+
 Tools: find, read_page, read_index, read_state, propose_page. The only write is
 propose_page, which pushes to the inbox (`okfmem inbox review` accepts it); nothing
 here edits pages/, state/ or views/. stdio is trusted like the local file system.
@@ -41,7 +44,17 @@ from memory_frontmatter import (  # noqa: E402
 )
 
 DEFAULT_STORE = os.environ.get("OKFMEM_STORE", os.path.expanduser("~/okfmem-store"))
-PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+# Revisions `initialize` negotiates, newest first.
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+# Revisions with no `initialize`: every request names one in `_meta` and is served on its own.
+STATELESS_VERSIONS = ("2026-07-28",)
+SUPPORTED_VERSIONS = STATELESS_VERSIONS + PROTOCOL_VERSIONS
+META_VERSION = "io.modelcontextprotocol/protocolVersion"
+META_CAPS = "io.modelcontextprotocol/clientCapabilities"
+META_SERVER = "io.modelcontextprotocol/serverInfo"
+SERVER_INFO = {"name": "okfmem", "version": "1"}
+# The tool list changes only when okfmem is upgraded, which restarts the server.
+LIST_TTL_MS = 3_600_000
 IDENTITY_TIMEOUT = 10
 REQUEST_TIMEOUT = 30
 MAX_BODY = 1_000_000
@@ -268,71 +281,166 @@ TOOLS = {
 }
 
 
-def _rpc_error(rid, code, message):
-    return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
+def _rpc_error(rid, code, message, data=None):
+    error = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": rid, "error": error}
 
 
-def handle_message(store, scope, msg, caller="local"):
-    """One JSON-RPC message in, response dict out (None for a notification)."""
+def _tool_list():
+    return [
+        {
+            "name": n,
+            "description": desc,
+            "inputSchema": {"type": "object", "properties": props, "required": req},
+        }
+        for n, (_fn, desc, props, req) in TOOLS.items()
+    ]
+
+
+def _call_tool(store, scope, params, caller):
+    """(result, None), or (None, (code, message)) for a JSON-RPC error."""
+    name, args = params.get("name"), params.get("arguments")
+    if not isinstance(name, str) or name not in TOOLS:
+        return None, (-32602, f"unknown tool: {name}")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return None, (-32602, "arguments must be an object")
+    try:
+        fn = TOOLS[name][0]
+        data = fn(store, scope, args, caller) if name == "propose_page" else fn(store, scope, args)
+        return {"content": [{"type": "text", "text": json.dumps(data)}], "isError": False}, None
+    except ToolError as e:
+        body = str(e) if e.problems is None else json.dumps(
+            {"error": str(e), "problems": e.problems})
+        return {"content": [{"type": "text", "text": body}], "isError": True}, None
+    except Exception:
+        # One bad call must not end a stdio session or leak a traceback remotely.
+        return None, (-32603, "internal error")
+
+
+def _is_stateless(method, params, headers):
+    if method == "initialize":
+        return False
+    if method == "server/discover":
+        return True
+    # Either the body's `_meta` or the HTTP header naming a newer revision makes the request
+    # stateless, so a header cannot ride past its validation on an older `_meta` version.
+    meta = params.get("_meta")
+    named = [meta.get(META_VERSION)] if isinstance(meta, dict) else []
+    if headers is not None:
+        named.append(headers.get("MCP-Protocol-Version"))
+    return any(v is not None and v not in PROTOCOL_VERSIONS for v in named)
+
+
+def _header_value(headers, name):
+    value = headers.get(name)
+    # A value that is not plain ASCII travels base64-encoded between `=?base64?` and `?=`.
+    if isinstance(value, str) and value.startswith("=?base64?") and value.endswith("?="):
+        try:
+            return base64.b64decode(value[9:-2], validate=True).decode("utf-8")
+        except ValueError:
+            return value
+    return value
+
+
+def _header_mismatch(headers, version, method, params):
+    """The HeaderMismatch message for a 2026-07-28 POST, or None when the headers match the body."""
+    want = [("MCP-Protocol-Version", version), ("Mcp-Method", method)]
+    if method == "tools/call":
+        want.append(("Mcp-Name", params.get("name")))
+    for name, body in want:
+        got = _header_value(headers, name)
+        if got is None:
+            return f"Header mismatch: {name} header is missing"
+        if got != body:
+            return f"Header mismatch: {name} header value '{got}' does not match body value '{body}'"
+    return None
+
+
+def _dispatch_stateless(store, scope, method, rid, params, caller, headers):
+    meta = params.get("_meta")
+    meta = meta if isinstance(meta, dict) else {}
+    version = meta.get(META_VERSION)
+    if not isinstance(version, str):
+        return 400, _rpc_error(rid, -32602, f"_meta needs {META_VERSION}")
+    if headers is not None:
+        mismatch = _header_mismatch(headers, version, method, params)
+        if mismatch:
+            return 400, _rpc_error(rid, -32020, mismatch)
+    if version not in STATELESS_VERSIONS:
+        data = {"supported": list(SUPPORTED_VERSIONS), "requested": version}
+        return 400, _rpc_error(rid, -32022, "Unsupported protocol version", data)
+    if not isinstance(meta.get(META_CAPS), dict):
+        return 400, _rpc_error(rid, -32602, f"_meta needs {META_CAPS}")
+    cache = {"ttlMs": LIST_TTL_MS, "cacheScope": "private"}
+    if method == "server/discover":
+        result = {"supportedVersions": list(SUPPORTED_VERSIONS),
+                  "capabilities": {"tools": {}}, **cache}
+    elif method == "tools/list":
+        result = {"tools": _tool_list(), **cache}
+    elif method == "tools/call":
+        result, err = _call_tool(store, scope, params, caller)
+        if err:
+            return 200, _rpc_error(rid, *err)
+    else:
+        return 404, _rpc_error(rid, -32601, f"method not found: {method}")
+    result = {"resultType": "complete", **result, "_meta": {META_SERVER: SERVER_INFO}}
+    return 200, {"jsonrpc": "2.0", "id": rid, "result": result}
+
+
+def dispatch(store, scope, msg, caller="local", headers=None):
+    """(HTTP status, response or None) for one JSON-RPC message.
+    `headers` are the HTTP request's, None over stdio."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-        return _rpc_error(None, -32600, "invalid request")
+        return 200, _rpc_error(None, -32600, "invalid request")
     method, rid = msg.get("method"), msg.get("id")
     params = msg.get("params")
     if not isinstance(params, dict):
         params = {}
     if "id" not in msg:
-        return None
+        return 202, None
+    if _is_stateless(method, params, headers):
+        return _dispatch_stateless(store, scope, method, rid, params, caller, headers)
     if method == "initialize":
         version = params.get("protocolVersion")
         result = {
             "protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "okfmem", "version": "1"},
+            "serverInfo": SERVER_INFO,
         }
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {
-            "tools": [
-                {
-                    "name": n,
-                    "description": desc,
-                    "inputSchema": {"type": "object", "properties": props, "required": req},
-                }
-                for n, (_fn, desc, props, req) in TOOLS.items()
-            ]
-        }
+        result = {"tools": _tool_list()}
     elif method == "tools/call":
-        name, args = params.get("name"), params.get("arguments")
-        if not isinstance(name, str) or name not in TOOLS:
-            return _rpc_error(rid, -32602, f"unknown tool: {name}")
-        if args is None:
-            args = {}
-        if not isinstance(args, dict):
-            return _rpc_error(rid, -32602, "arguments must be an object")
-        try:
-            fn = TOOLS[name][0]
-            data = fn(store, scope, args, caller) if name == "propose_page" else fn(store, scope, args)
-            result = {"content": [{"type": "text", "text": json.dumps(data)}], "isError": False}
-        except ToolError as e:
-            body = str(e) if e.problems is None else json.dumps(
-                {"error": str(e), "problems": e.problems})
-            result = {"content": [{"type": "text", "text": body}], "isError": True}
-        except Exception:
-            # One bad call must not end a stdio session or leak a traceback remotely.
-            return _rpc_error(rid, -32603, "internal error")
+        result, err = _call_tool(store, scope, params, caller)
+        if err:
+            return 200, _rpc_error(rid, *err)
     else:
-        return _rpc_error(rid, -32601, f"method not found: {method}")
-    return {"jsonrpc": "2.0", "id": rid, "result": result}
+        return 200, _rpc_error(rid, -32601, f"method not found: {method}")
+    return 200, {"jsonrpc": "2.0", "id": rid, "result": result}
+
+
+def handle_message(store, scope, msg, caller="local"):
+    """One JSON-RPC message in, response dict out (None for a notification)."""
+    return dispatch(store, scope, msg, caller)[1]
+
+
+def dispatch_text(store, scope, text, caller="local", headers=None):
+    """Parse and dispatch: (HTTP status, response or None)."""
+    try:
+        msg = json.loads(text)
+    except (ValueError, RecursionError):
+        return 200, _rpc_error(None, -32700, "parse error")
+    return dispatch(store, scope, msg, caller, headers)
 
 
 def handle_text(store, scope, text, caller="local"):
     """Parse and dispatch; returns the response dict or None."""
-    try:
-        msg = json.loads(text)
-    except (ValueError, RecursionError):
-        return _rpc_error(None, -32700, "parse error")
-    return handle_message(store, scope, msg, caller)
+    return dispatch_text(store, scope, text, caller)[1]
 
 
 def serve_stdio(store, stdin=None, stdout=None):
@@ -395,7 +503,7 @@ def token_claims(token):
 
 
 class Access:
-    """Verdicts: (200, email), (401, None) or (503, None). Never a pass on doubt."""
+    """Verdicts: (200, email), (401, None), (403, None) or (503, None). Never a pass on doubt."""
 
     def __init__(self, team, aud, emails, fetch=fetch_identity, clock=time.time):
         self.team, self.aud = team, aud
@@ -430,8 +538,10 @@ class Access:
         if status >= 500:
             return 503, None
         email = ident.get("email") if status == 200 and isinstance(ident, dict) else None
-        if not isinstance(email, str) or email.lower() not in self.emails:
+        if not isinstance(email, str) or not email.strip():
             return 401, None
+        if email.lower() not in self.emails:
+            return 403, None
         with self._lock:
             for k in [k for k, v in self._cache.items() if v[1] <= now]:
                 del self._cache[k]
@@ -448,21 +558,23 @@ def make_http_server(store, scope, access, host, port):
     class Handler(BaseHTTPRequestHandler):
         timeout = REQUEST_TIMEOUT
 
-        def _send(self, code, body=b"", ctype="application/json"):
+        def _send(self, code, body=b"", ctype="application/json", headers=()):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            for k, v in headers:
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def _refuse(self, code, body=b""):
+        def _refuse(self, code, body=b"", headers=()):
             # Windows resets a socket closed over unread bytes, so the client would
             # see the reset instead of this status: drain the body first.
             length = self._length()
             if 0 < length <= MAX_BODY:
                 self.rfile.read(length)
             self.close_connection = True
-            self._send(code, body)
+            self._send(code, body, headers=headers)
 
         def _length(self):
             try:
@@ -475,18 +587,26 @@ def make_http_server(store, scope, access, host, port):
                 return self._refuse(404)
             code, email = access.check(self.headers.get("Cf-Access-Jwt-Assertion"))
             if code != 200:
-                msg = "unauthorized" if code == 401 else "access check unavailable"
+                msg = {401: "unauthorized", 403: "forbidden"}.get(code, "access check unavailable")
                 return self._refuse(code, json.dumps({"error": msg}).encode())
             length = self._length()
             if not 0 < length <= MAX_BODY:
                 return self._send(400, b'{"error": "bad request body"}')
-            resp = handle_text(store, scope, self.rfile.read(length).decode("utf-8", "replace"), email)
+            text = self.rfile.read(length).decode("utf-8", "replace")
+            status, resp = dispatch_text(store, scope, text, email, self.headers)
             if resp is None:
                 return self._send(202)
-            self._send(200, json.dumps(resp).encode())
+            self._send(status, json.dumps(resp).encode())
 
         def do_GET(self):
-            self._send(405, b'{"error": "POST /mcp only"}')
+            if self.path != "/mcp":
+                return self._send(404)
+            self._send(405, b'{"error": "POST /mcp only"}', headers=(("Allow", "POST"),))
+
+        def do_DELETE(self):
+            if self.path != "/mcp":
+                return self._refuse(404)
+            self._refuse(405, b'{"error": "POST /mcp only"}', headers=(("Allow", "POST"),))
 
         def log_message(self, *args):
             pass
