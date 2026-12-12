@@ -111,6 +111,15 @@ def test_save_documents_the_fallback_record_step_and_unknown_identity():
     assert "Cursor" in exit3
 
 
+def test_fallback_closing_line_says_state_written_only_when_state_was_written():
+    text = SAVE.read_text(encoding="utf-8")
+    step8 = "\n".join(line for h3, _, line in _lines_with_headings(text)
+                      if h3 and h3.startswith("### Step 8"))
+    assert "`saved: N pages, STATE.md unchanged (no active work)`" in step8
+    assert "`saved: N pages, STATE.md written`" in step8
+    assert "only when Step 5 wrote `$STATE_FILE`" in step8
+
+
 def test_overview_skill_describes_the_background_flow():
     rows = [ln for ln in OVERVIEW.read_text(encoding="utf-8").splitlines() if ln.startswith("| **")]
     assert "focus notes, background capture (foreground fallback)" in rows[0]

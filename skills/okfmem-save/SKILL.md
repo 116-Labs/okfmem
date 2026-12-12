@@ -157,7 +157,7 @@ First apply `prompts/capture-triage.md` to the session: when it says skip and th
   okfmem state check --store "$STORE_PATH" --project "$PROJECT_NAME" --session "$SESSION_ID"
   # or: okfmem state check --store "$STORE_PATH" --project "$PROJECT_NAME" --since "<baseline_modified>" --hash "<baseline_hash>"
   ```
-  On a mismatch another session or machine saved state meanwhile: fold its still-live items into this session's left-off and next-steps sections, tagged `(from <machine>, <modified>)`, as `prompts/capture.md`'s fold policy says. Then `Write` `$STATE_FILE` whole (never `Edit` or append), stamping `modified:` fresh, since `okfmem sync`/`okfmem pull` resolve cross-machine conflicts by it. With a SESSION_ID, run `okfmem state refresh --store "$STORE_PATH" --project "$PROJECT_NAME" --session "$SESSION_ID"` after the write.
+  When the session has no active work (`prompts/capture.md` returns `"state": null`), write no `$STATE_FILE` (no check, no refresh) and let Step 8 report it. Otherwise, on a mismatch another session or machine saved state meanwhile: fold its still-live items into this session's left-off and next-steps sections, tagged `(from <machine>, <modified>)`, as `prompts/capture.md`'s fold policy says. Then `Write` `$STATE_FILE` whole (never `Edit` or append), stamping `modified:` fresh, since `okfmem sync`/`okfmem pull` resolve cross-machine conflicts by it. With a SESSION_ID, run `okfmem state refresh --store "$STORE_PATH" --project "$PROJECT_NAME" --session "$SESSION_ID"` after the write.
 - **Recompile and spot-check** the view (8192-byte ceiling, `memory_reindex.STATE_BUDGET_BYTES`):
   ```bash
   okfmem init --resolve-project --compile --store "$STORE_PATH"
@@ -233,7 +233,7 @@ When Step 5 wrote nothing (triage said skip), skip the sync and record with `--o
 Print exactly one of:
 
 - `queued: N focus items` (exit 0; `okfmem status` later shows the job as `queued`, `saved`, `skipped`, `conflict` or `failed`)
-- `saved: N pages, STATE.md written` (fallback), with the commit sha the Step 7 sync printed, and `automatic deduplication unavailable (session identity unknown)` when the identity was `null`
+- `saved: N pages, STATE.md written` (fallback), only when Step 5 wrote `$STATE_FILE`; with no active work (`"state": null`) it wrote pages only, so print `saved: N pages, STATE.md unchanged (no active work)` instead. Either line carries the commit sha the Step 7 sync printed, and `automatic deduplication unavailable (session identity unknown)` when the identity was `null`
 - `skipped: <reason>` (fallback only: by `prompts/capture-triage.md` the session held nothing worth keeping, so nothing was written)
 
 Then add:
