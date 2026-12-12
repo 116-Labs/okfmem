@@ -35,23 +35,30 @@ def iter_turns(path=DEFAULT_PATH, project=None):
     if not os.path.isfile(path):
         return
     per_conv = {}
-    with open(path, "r", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                d = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            ws = d.get("workspace")
-            proj = _project_from_workspace(ws)
-            if project and proj != project:
-                continue
-            conv = d.get("conversationId") or "unknown"
-            text = scrub(d.get("display", "")).strip()
-            if not text:
-                continue
-            idx = per_conv.get(conv, 0)
-            per_conv[conv] = idx + 1
-            yield Turn(HARNESS, proj, conv, d.get("timestamp"), idx, "user", text)
+    try:
+        fh = open(path, "r", errors="replace")
+    except OSError:
+        return
+    with fh:
+        try:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ws = d.get("workspace")
+                proj = _project_from_workspace(ws)
+                if project and proj != project:
+                    continue
+                conv = d.get("conversationId") or "unknown"
+                text = scrub(d.get("display", "")).strip()
+                if not text:
+                    continue
+                idx = per_conv.get(conv, 0)
+                per_conv[conv] = idx + 1
+                yield Turn(HARNESS, proj, conv, d.get("timestamp"), idx, "user", text)
+        except OSError:
+            return
