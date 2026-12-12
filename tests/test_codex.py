@@ -603,6 +603,90 @@ def test_unreadable_claude_transcript_is_skipped_on_index_and_distill(
     assert "okfmem distill" in capsys.readouterr().out
 
 
+def test_unreadable_agy_history_is_skipped_on_index_and_distill(
+    tmp_path, monkeypatch, capsys
+):
+    db = tmp_path / "sessions.db"
+    store = tmp_path / "store"
+    store.mkdir()
+    root = tmp_path / "codex"
+    _write_codex_rollout(
+        root / "2026" / "open.jsonl", "cx-open", str(tmp_path), "readablecodex text"
+    )
+    history = tmp_path / "agy" / "history.jsonl"
+    history.parent.mkdir()
+    history.write_text(
+        json.dumps(
+            {
+                "conversationId": "ag-locked",
+                "display": "lockedagy text",
+                "timestamp": 1,
+                "workspace": str(tmp_path),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def fake_open(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(memory_search.agy, "open", fake_open, raising=False)
+    assert list(memory_search.agy.iter_turns(str(history))) == []
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "okfmem search",
+            "index",
+            "--codex-root",
+            str(root),
+            "--claude-root",
+            str(tmp_path / "none"),
+            "--agy-path",
+            str(history),
+            "--copilot-root",
+            str(tmp_path / "none"),
+            "--store",
+            str(store),
+            "--db",
+            str(db),
+        ],
+    )
+    memory_search.main()
+    assert "indexed 1 turns" in capsys.readouterr().out
+
+    con = sqlite3.connect(db)
+    texts = [t for (t,) in con.execute("SELECT text FROM turns").fetchall()]
+    con.close()
+    assert any("readablecodex" in t for t in texts)
+    assert not any("lockedagy" in t for t in texts)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "okfmem distill",
+            "--store",
+            str(store),
+            "--codex-root",
+            str(root),
+            "--claude-root",
+            str(tmp_path / "none"),
+            "--copilot-root",
+            str(tmp_path / "none"),
+            "--agy-path",
+            str(history),
+            "--min-sessions",
+            "1",
+            "--all-projects",
+        ],
+    )
+    memory_distill.main()
+    assert "okfmem distill" in capsys.readouterr().out
+
+
 def test_unreadable_claude_project_dir_or_root_is_skipped_by_iter_turns(
     tmp_path, monkeypatch
 ):
