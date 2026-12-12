@@ -578,7 +578,8 @@ config prompt as the other harnesses; `--dry-run` writes nothing.
   accepts `--copilot-root`.
 
 Setting `disableAllHooks` or starting Copilot with `--no-custom-instructions`
-turns recall off. `okfmem uninstall` removes the managed block, okfmem's skill
+turns recall off. `./uninstall.sh` (or `uninstall.ps1`; see
+[Uninstalling](#uninstalling)) removes the managed block, okfmem's skill
 links, and `okfmem.json` (only when all its handlers belong to okfmem); other
 instructions, skills, and hook files stay.
 
@@ -603,7 +604,7 @@ other harnesses; `--dry-run` writes nothing.
   `~/.cursor/projects`); `okfmem search QUERY --harness cursor` filters it, and
   `okfmem distill` accepts `--cursor-root`.
 
-`okfmem uninstall` removes only okfmem's skill links and hook entries; other
-skills and hooks stay.
+`./uninstall.sh` (or `uninstall.ps1`; see [Uninstalling](#uninstalling))
+removes only okfmem's skill links and hook entries; other skills and hooks stay.
 
 Gaal renders its skills (`.claude/skills/gaal-*`, `.agents/skills/gaal-*`) from its templates when it dispatches a run, so they are not committed here; `gaal skills render` writes them locally, to read or to run one by hand.
