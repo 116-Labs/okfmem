@@ -236,3 +236,29 @@ def page_paths(store):
         if os.path.isdir(d):
             out.extend(os.path.join(d, p) for p in page_files(d))
     return out
+
+
+def is_stub_state_text(text, name):
+    """True when `text` is empty or exactly what init seeds for `name`."""
+    text = text.replace("\r\n", "\n")
+    if not text.strip():
+        return True
+    n = re.escape(name)
+    seed = (
+        rf"---\nname: {n}-state\ndescription: Active-state snapshot for {n}\n"
+        rf"type: state\n(?:modified: \d{{4}}-\d{{2}}-\d{{2}}\n)?---\n\n"
+        rf"# STATE — {n}\n\n?"
+        r"(?:No session saved yet\. Run `/okfmem-save` at the end of a "
+        r"session to populate this\.\n)?"
+    )
+    return re.fullmatch(seed, text) is not None
+
+
+def is_stub_state(path, name):
+    """True when the state file is missing or exactly what init seeds for `name`."""
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            text = f.read()
+    except OSError:
+        return True
+    return is_stub_state_text(text, name)

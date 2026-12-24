@@ -61,10 +61,13 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+
+from memory_frontmatter import is_stub_state_text
 
 # A lock older than this is treated as abandoned (owning process died without
 # releasing it) and is broken rather than left to deadlock future syncs.
@@ -328,19 +331,54 @@ def _has_unmerged_paths(store):
     return any(line[:2] in _UNMERGED_CODES for line in st.stdout.splitlines())
 
 
+def _is_stub_state_file(full, rel_path):
+    """True only when `rel_path` is `state/<name>.md`, readable, and stub-only."""
+    parts = rel_path.split("/")
+    if len(parts) != 2 or parts[0] != "state" or not parts[1].endswith(".md"):
+        return False
+    if os.path.islink(full) or not os.path.isfile(full):
+        return False
+    name = parts[1][:-3]
+    try:
+        with open(full, "r", encoding="utf-8", newline="") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return is_stub_state_text(text, name)
+
+
+def _unique_displaced_dir(store):
+    base = os.path.join(store, ".okfmem", "displaced")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    candidate = stamp
+    idx = 1
+    while os.path.exists(os.path.join(base, candidate)):
+        candidate = f"{stamp}-{idx}"
+        idx += 1
+    return candidate, os.path.join(base, candidate)
+
+
 def clear_untracked_blockers(store, upstream="@{u}"):
-    """Untracked files that `upstream` also tracks would make git refuse the
-    pull ("would be overwritten") and the failure reads like a rebase conflict.
-    Delete those whose content equals the incoming blob (the pull re-creates
-    them tracked); keep the rest. Returns (deleted, differing) path lists, and
-    ([], []) when anything can't be read: fail closed, never delete on doubt."""
+    """Clear untracked files that `upstream` also tracks so pull can proceed.
+
+    Deletes files identical to the incoming blob and readable `state/<name>.md`
+    seed stubs; moves any other blocker byte-for-byte under
+    `<store>/.okfmem/displaced/<UTC timestamp>/<rel_path>`. Returns
+    `(deleted, blocked, moved)` path lists, and `([], [], [])` mid-rebase,
+    when `upstream` has no incoming commits, or when git state cannot be read.
+    """
+    if _rebase_in_progress(store):
+        return [], [], []
+    anc = _git(store, "merge-base", "--is-ancestor", upstream, "HEAD")
+    if anc.returncode != 1:
+        return [], [], []
     other = _git(store, "ls-files", "-z", "--others", "--exclude-standard")
     tree = _git(store, "ls-tree", "-r", "-z", "--full-tree", upstream)
     if other.returncode != 0 or tree.returncode != 0:
-        return [], []
+        return [], [], []
     untracked = {p for p in other.stdout.split("\0") if p}
     if not untracked:
-        return [], []
+        return [], [], []
     incoming = {}
     for entry in tree.stdout.split("\0"):
         meta, _, path = entry.partition("\t")
@@ -348,7 +386,9 @@ def clear_untracked_blockers(store, upstream="@{u}"):
             parts = meta.split()
             if len(parts) == 3:
                 incoming[path] = (parts[0], parts[2])
-    deleted, differing = [], []
+    deleted, blocked, moved = [], [], []
+    stamp = None
+    dest_root = None
     for path in sorted(incoming):
         mode, blob = incoming[path]
         full = os.path.join(store, *path.split("/"))
@@ -356,16 +396,34 @@ def clear_untracked_blockers(store, upstream="@{u}"):
         if mode in ("100644", "100755") and not os.path.islink(full):
             h = _git(store, "hash-object", "--", path)
             same = h.returncode == 0 and h.stdout.strip() == blob
-        if same:
+        if same or _is_stub_state_file(full, path):
             try:
                 os.remove(full)
             except OSError:
-                differing.append(path)
+                blocked.append(path)
                 continue
             deleted.append(path)
         else:
-            differing.append(path)
-    return deleted, differing
+            if dest_root is None:
+                stamp, dest_root = _unique_displaced_dir(store)
+            dest = os.path.join(dest_root, *path.split("/"))
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.move(full, dest)
+            except OSError:
+                blocked.append(path)
+                continue
+            moved.append(f".okfmem/displaced/{stamp}/{path}")
+    return deleted, blocked, moved
+
+
+def displaced_note(moved):
+    """One-line summary naming how many untracked files moved and the folder."""
+    if not moved:
+        return ""
+    folder = "/".join(moved[0].split("/")[:3])
+    noun = "file" if len(moved) == 1 else "files"
+    return f"moved {len(moved)} untracked {noun} to {folder}"
 
 
 def untracked_blocker_reason(paths):
@@ -795,6 +853,7 @@ def sync_store(store, message, do_push=True, do_pull=True, token=None, author=No
     if lock is None:
         res["reason"] = "another okfmem sync holds the lock; skipped."
         return res
+    moved = []
     try:
         # A human (or another session) is mid hand-resolve of a store conflict
         # — `.git/rebase-merge` is present and the working tree may hold literal
@@ -834,7 +893,7 @@ def sync_store(store, message, do_push=True, do_pull=True, token=None, author=No
                         # A pre-existing rebase-in-progress was already caught
                         # by the early return at the top of the try, so the
                         # tree is clean here and this pull's own rebase is safe.
-                        _, blocked = clear_untracked_blockers(store)
+                        _, blocked, moved = clear_untracked_blockers(store)
                         if blocked:
                             res["conflict"] = True
                             res["reason"] = (
@@ -904,7 +963,8 @@ def sync_store(store, message, do_push=True, do_pull=True, token=None, author=No
         if scope is not None and len(scope) == 1:
             has_changes = False
         else:
-            added = _git(store, "add", "-A", *(scope or []))
+            add_args = scope or ["--", ".", ":!.okfmem/displaced"]
+            added = _git(store, "add", "-A", *add_args)
             if added.returncode != 0:
                 # Commit nothing, but still fall through to push-when-ahead so
                 # an earlier unpushed commit is not stranded by an unstageable
@@ -962,6 +1022,9 @@ def sync_store(store, message, do_push=True, do_pull=True, token=None, author=No
             res["push_error"] = p.stderr.strip() or "push failed."
         return res
     finally:
+        if moved:
+            note = displaced_note(moved)
+            res["reason"] = f"{res['reason']}\n{note}" if res["reason"] else note
         _release_lock(store, lock)
 
 

@@ -16,6 +16,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from memory_frontmatter import (  # noqa: E402
     find_frontmatter,
+    is_stub_state as _is_stub_state,
     merge_labels,
     page_paths,
     parse_labels,
@@ -60,26 +61,6 @@ def pages_with_label(store, name):
 
 def _state_path(store, name):
     return os.path.join(store, "state", f"{name}.md")
-
-
-def _is_stub_state(path, name):
-    """True when the state file is missing or exactly what init seeds for `name`."""
-    try:
-        text = _read(path)
-    except OSError:
-        return True
-    text = text.replace("\r\n", "\n")
-    if not text.strip():
-        return True
-    n = re.escape(name)
-    seed = (
-        rf"---\nname: {n}-state\ndescription: Active-state snapshot for {n}\n"
-        rf"type: state\n(?:modified: \d{{4}}-\d{{2}}-\d{{2}}\n)?---\n\n"
-        rf"# STATE — {n}\n\n?"
-        r"(?:No session saved yet\. Run `/okfmem-save` at the end of a "
-        r"session to populate this\.\n)?"
-    )
-    return re.fullmatch(seed, text) is not None
 
 
 def _linked_project(store, claude_projects, root):
