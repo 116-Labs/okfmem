@@ -786,15 +786,15 @@ def _ensure_okfmem_ignored(store):
         excl = os.path.join(store, excl)
     try:
         os.makedirs(os.path.dirname(excl), exist_ok=True)
-        existing = ""
+        existing = b""
         if os.path.isfile(excl):
-            with open(excl, "r", encoding="utf-8") as f:
+            with open(excl, "rb") as f:
                 existing = f.read()
-        if ".okfmem/" not in existing.splitlines():
-            with open(excl, "a", encoding="utf-8") as f:
-                if existing and not existing.endswith("\n"):
-                    f.write("\n")
-                f.write(".okfmem/\n")
+        if b".okfmem/" not in existing.splitlines():
+            with open(excl, "ab") as f:
+                if existing and not existing.endswith((b"\n", b"\r")):
+                    f.write(b"\n")
+                f.write(b".okfmem/\n")
     except OSError:
         pass
 
@@ -867,6 +867,66 @@ def _format_age(seconds):
     return f"{int(seconds // 3600)}h"
 
 
+def _claim_nudge_stale(okfmem_dir, today_date, interval_days):
+    """Atomically check and claim the stale-store cooldown under a per-store lock (#319)."""
+    os.makedirs(okfmem_dir, exist_ok=True)
+    lock_path = os.path.join(okfmem_dir, "nudge_stale.lock")
+    nudge_file = os.path.join(okfmem_dir, "nudge_stale")
+    deadline = time.monotonic() + 2.0
+    fd = None
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lock_path) > 30:
+                    os.remove(lock_path)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+    try:
+        if os.path.isfile(nudge_file):
+            try:
+                with open(nudge_file, "r", encoding="utf-8") as f:
+                    last_date = datetime.strptime(f.read().strip(), "%Y-%m-%d").date()
+                if (today_date - last_date).days < interval_days:
+                    return False
+            except (OSError, ValueError):
+                pass
+        tmp_path = f"{nudge_file}.{os.getpid()}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(today_date.strftime("%Y-%m-%d"))
+        os.replace(tmp_path, nudge_file)
+        return True
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
+
+
+def _quote_store_arg(store, is_windows=None):
+    if is_windows is None:
+        is_windows = os.name == "nt"
+    if not is_windows:
+        return shlex.quote(store)
+    quoted = subprocess.list2cmdline([store])
+    if quoted.startswith('"') and quoted.endswith('"'):
+        return quoted
+    escaped = store.replace('"', '\\"')
+    if escaped.endswith("\\"):
+        escaped += "\\"
+    return f'"{escaped}"'
+
+
 def stale_store_notice(store, label=None, now=None):
     """Return a one-line notice when <store> has failed for >24h (#319), rate-limited
     to once a day (once a week with no remote) via <store>/.okfmem/nudge_stale."""
@@ -897,27 +957,13 @@ def stale_store_notice(store, label=None, now=None):
 
         interval_days = 7 if not _has_remote(store) else 1
         today_date = now_dt.astimezone(timezone.utc).date()
-        nudge_file = os.path.join(okfmem_dir, "nudge_stale")
-        if os.path.isfile(nudge_file):
-            try:
-                with open(nudge_file, "r", encoding="utf-8") as f:
-                    last_date = datetime.strptime(f.read().strip(), "%Y-%m-%d").date()
-                if (today_date - last_date).days < interval_days:
-                    return None
-            except (OSError, ValueError):
-                pass
-
-        try:
-            os.makedirs(okfmem_dir, exist_ok=True)
-            with open(nudge_file, "w", encoding="utf-8") as f:
-                f.write(today_date.strftime("%Y-%m-%d"))
-        except OSError:
-            pass
+        if not _claim_nudge_stale(okfmem_dir, today_date, interval_days):
+            return None
 
         age_str = _format_age(age_secs)
         reason = (data.get("reason") or "pull failed").splitlines()[0].strip()
         prefix = f"okfmem pull [{label}]" if label else "okfmem pull"
-        quoted = subprocess.list2cmdline([store]) if os.name == "nt" else shlex.quote(store)
+        quoted = _quote_store_arg(store)
         cmd = f"okfmem pull --store {quoted}"
         return (f"{prefix}: store has not updated for {age_str} ({reason}). "
                 f"Run `{cmd}` to inspect.")

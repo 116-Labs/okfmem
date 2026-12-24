@@ -1067,3 +1067,55 @@ def test_main_skips_empty_attached_path_for_health_and_notice(tmp_path, monkeypa
         mp.main()
     assert exc.value.code == 0
     assert not (cwd_dir / ".okfmem").exists()
+
+
+def test_main_handles_non_utf8_exclude_file(tmp_path, monkeypatch):
+    _origin, store = _seed(tmp_path)
+    excl = os.path.join(store, ".git", "info", "exclude")
+    os.makedirs(os.path.dirname(excl), exist_ok=True)
+    with open(excl, "wb") as f:
+        f.write(b"# caf\xe9\n")
+
+    monkeypatch.setattr(mp, "pull_attached", lambda *a, **k: [])
+    monkeypatch.setattr(mp, "unlinked_repo_notice", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "check_inbox_nudge", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["okfmem", "--quiet", "--store", store])
+
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    assert os.path.isfile(os.path.join(store, ".okfmem", "health.json"))
+    with open(excl, "rb") as f:
+        raw = f.read()
+    assert b"# caf\xe9\n" in raw
+    assert b".okfmem/" in raw.splitlines()
+
+
+def test_stale_store_notice_concurrent_calls_emit_once(tmp_path):
+    import concurrent.futures
+    import json as _json
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    store = str(tmp_path / "concurrent")
+    os.makedirs(os.path.join(store, ".okfmem"), exist_ok=True)
+    t0 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+    failing_since = (t0 - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(os.path.join(store, ".okfmem", "health.json"), "w", encoding="utf-8") as f:
+        _json.dump({"last_ok": None, "failing_since": failing_since, "reason": "offline"}, f)
+
+    barrier = threading.Barrier(4)
+
+    def _call():
+        barrier.wait()
+        return mp.stale_store_notice(store, now=t0)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(lambda _: _call(), range(4)))
+    emitted = [r for r in results if r is not None]
+    assert len(emitted) == 1
+
+
+def test_quote_store_arg_windows_always_double_quoted():
+    assert mp._quote_store_arg(r"C:\Stores\R&D", is_windows=True) == r'"C:\Stores\R&D"'
+    assert mp._quote_store_arg(r"C:\Stores\team store", is_windows=True) == r'"C:\Stores\team store"'
