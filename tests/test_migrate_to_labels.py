@@ -438,3 +438,32 @@ def test_reindex_verify_exits_zero_and_workstation_warning(tmp_path):
     view_beta = store / "views" / "beta"
     assert view_beta.is_dir()
     assert mr.main(["--verify", str(view_beta)]) == 0
+
+
+def test_post_migration_check_reports_unlabeled_pages_separately(tmp_path, capsys):
+    store = tmp_path / "unlabeled-store"
+    _init_git_store(store)
+    bad_dir = store / "projects" / "my notes"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "a.md").write_text(
+        "---\nname: Unlabeled Note\n---\n\n# Unlabeled Note\nBody.\n",
+        encoding="utf-8",
+    )
+    (store / "registry.json").write_text(
+        json.dumps({"map": {}, "overrides": {}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    _commit_store(store, "setup unlabeled project")
+
+    out = io.StringIO()
+    code = mm.migrate(
+        str(store),
+        dry_run=False,
+        typed_confirm="migrate",
+        retarget_confirm=False,
+        out=out,
+    )
+    assert code == 1
+    err = capsys.readouterr().err
+    assert f"error: unlabeled pages in pages/: {store / 'pages' / 'a.md'}" in err
+    assert "dangling links or orphans" not in err
