@@ -366,7 +366,7 @@ def _read_rebase_file(path):
 
 def _rebase_started_by_okfmem(store):
     """True when HEAD's most recent rebase-start reflog entry is okfmem's."""
-    r = _git(store, "log", "-g", "-n", "50", "--format=%gs", "HEAD")
+    r = _git(store, "log", "-g", "--format=%gs", "HEAD")
     if r.returncode != 0:
         return False
     prefix = f"{_REBASE_REFLOG_ACTION} (start):"

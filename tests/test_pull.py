@@ -1382,6 +1382,42 @@ def test_pull_writes_and_clears_rebase_marker_on_normal_rebase(
 
 
 @pytest.mark.os_real
+def test_abandoned_okfmem_rebase_past_50_reflog_entries_is_recovered(
+    tmp_path, monkeypatch, start_mid_rebase
+):
+    import subprocess
+    import time
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+    start_mid_rebase(store, reflog_action=ms._REBASE_REFLOG_ACTION)
+    assert mp._rebase_in_progress(store)
+
+    for i in range(55):
+        r = subprocess.run(
+            ["git", "-C", store, "update-ref", "-m",
+             f"{ms._REBASE_REFLOG_ACTION} (pick): step {i}", "HEAD", "HEAD"],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+
+    marker = _write_bound_marker(store, 99999999)
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: False)
+    if os.name == "nt":
+        old = time.time() - ms.LOCK_STALE_SECONDS - 60
+        os.utime(marker, (old, old))
+        os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert not mp._rebase_in_progress(store)
+    assert os.path.exists(os.path.join(store, "c.txt"))
+    assert os.path.exists(os.path.join(store, "d.txt"))
+
+
+@pytest.mark.os_real
 def test_real_content_conflict_still_exits_one(tmp_path, monkeypatch):
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "remote", "REMOTE", fname="a.txt")
