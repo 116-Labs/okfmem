@@ -549,26 +549,26 @@ def _newer_state(candidate, current):
 
 
 def _make_view_state_link(store, view_dir, repo):
-    state_dir = os.path.join(store, "state")
-    os.makedirs(state_dir, exist_ok=True)
-    state_target = os.path.join(state_dir, f"{repo}.md")
+    state_target = os.path.join(store, "state", f"{repo}.md")
+    link_path = os.path.join(view_dir, "STATE.md")
     if not os.path.isfile(state_target):
-        proj_state = os.path.join(store, "projects", repo, "STATE.md")
-        if os.path.isfile(proj_state):
-            shutil.copy2(proj_state, state_target)
-        else:
-            today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            with open(state_target, "w", encoding="utf-8") as f:
+        if os.path.islink(link_path):
+            try:
+                os.unlink(link_path)
+            except OSError:
+                return
+        if not os.path.isfile(link_path):
+            with open(link_path, "w", encoding="utf-8") as f:
                 f.write(
                     "---\n"
                     f"name: {repo}-state\n"
                     f"description: Active-state snapshot for {repo}\n"
                     "type: state\n"
-                    f"modified: {today_iso}\n"
                     "---\n\n"
                     f"# STATE — {repo}\n\n"
                 )
-    link_path = os.path.join(view_dir, "STATE.md")
+        return
+
     rel_state = os.path.relpath(state_target, view_dir)
     if os.path.islink(link_path):
         if os.path.normcase(os.path.realpath(link_path)) == os.path.normcase(os.path.realpath(state_target)):
@@ -579,9 +579,9 @@ def _make_view_state_link(store, view_dir, repo):
             pass
     elif os.path.isfile(link_path):
         # #121: a plain STATE.md in a view is a stale copy (Windows fallback)
-        # or a stub an older init seeded; either one shadows state/<repo>.md,
-        # the synced source of truth. Keep its content only if it is newer,
-        # then replace it with a fresh link (or copy).
+        # or a placeholder an earlier init wrote; either one shadows
+        # state/<repo>.md, the synced source of truth. Keep its content only if
+        # it is newer, then replace it with a fresh link (or copy).
         if _newer_state(link_path, state_target):
             shutil.copy2(link_path, state_target)
         os.remove(link_path)
@@ -599,10 +599,8 @@ def _make_view_state_link(store, view_dir, repo):
     shutil.copy2(state_target, link_path)
 
 
-def compile_view(store, repo, org=None, stack=None, aliases=None, reg=None,
-                 seed_state=True):
-    """Compile dynamic MEMORY.md projection and lane indexes into views/<repo>/.
-    seed_state=False never creates a missing tracked state/<repo>.md (#249)."""
+def compile_view(store, repo, org=None, stack=None, aliases=None, reg=None):
+    """Compile dynamic MEMORY.md projection and lane indexes into views/<repo>/."""
     view_dir = os.path.join(store, "views", repo)
     os.makedirs(view_dir, exist_ok=True)
 
@@ -789,8 +787,7 @@ def compile_view(store, repo, org=None, stack=None, aliases=None, reg=None,
         {p["slug"] for tier in (repo_pages, org_pages, stack_pages)
          for p in tier if not p["store"]})
     _make_view_store_links(view_dir, attached)
-    if seed_state or os.path.isfile(os.path.join(store, "state", f"{repo}.md")):
-        _make_view_state_link(store, view_dir, repo)
+    _make_view_state_link(store, view_dir, repo)
 
 
 def _sync_copied_view_pages(store, view_dir, included):
@@ -2546,7 +2543,7 @@ def link_project_memory(
         # #112: on the flat pool the memory dir is the compiled view, never
         # projects/<name>. Compile it here -- views/ is per-machine, so a
         # machine that pulled a migrated store has none yet; compile_view
-        # also seeds state/<name>.md when the repo has no state.
+        # writes a placeholder STATE.md in the view when state/<name>.md is absent.
         target = os.path.join(store, "views", name)
         variant = _view_case_variant(store, name)
         if variant:
@@ -3600,9 +3597,8 @@ def cmd_run(
             print(f"{glyph('warn')} {memory_relabel.format_hint(old_name, resolved['project'])}")
     elif (resolved["project"] and resolved["state"] != "ready"
           and not has_layout_marker(store)):
-        # Flat pool: the link step below compiles views/<repo> and seeds
-        # state/<repo>.md. Seeding the view here left a plain stub STATE.md
-        # there that shadowed the real state (#121).
+        # Flat pool: the link step below compiles views/<repo> with a
+        # placeholder STATE.md when state/<repo>.md does not exist yet (#321).
         if not dry_run:
             _seed_store_project(resolved["memory_dir"], resolved["project"])
         print(f"{glyph('chg')} project memory {'would seed' if dry_run else 'seeded'} {resolved['project']}")

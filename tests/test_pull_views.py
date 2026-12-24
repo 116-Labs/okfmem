@@ -33,11 +33,10 @@ def _seed_store(tmp_path):
     _commit(store, "registry.json",
             json.dumps({"map": {}, "overrides": {}, "aliases": {}}))
     _commit(store, "pages/first.md", _page("first", "repo:x"))
+    _commit(store, "state/x.md",
+            "---\nname: x-state\ntype: state\n---\n\n# STATE — x\n")
     _git(store, "push", "-q", "-u", "origin", "HEAD")
     mi.compile_view(store, "x")
-    _git(store, "add", "-A")
-    _git(store, "commit", "-qm", "state")
-    _git(store, "push", "-q")
     return origin, store
 
 
@@ -94,6 +93,8 @@ def test_pull_of_a_state_deletion_does_not_reseed_state(tmp_path, monkeypatch):
     _run_pull(store, monkeypatch)
 
     assert not Path(store, "state", "x.md").exists()
+    assert Path(store, "views", "x", "STATE.md").is_file()
+    assert not Path(store, "views", "x", "STATE.md").is_symlink()
     assert _git(store, "status", "--porcelain").stdout == ""
 
 

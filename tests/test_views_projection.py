@@ -386,6 +386,7 @@ def test_stop_hook_consolidate_refreshes_view(tmp_path, monkeypatch):
         markers=["pyproject.toml"],
     )
     store = _make_store(tmp_path / "store")
+    mi.resolve_project(store, cwd=repo, compile=True)
     _write_page(store, "hook-page", ["repo:hookrepo"], title="Hook Page")
 
     # Hook runs consolidate with --stdin-hook payload specifying cwd
@@ -409,6 +410,7 @@ def test_stop_hook_consolidate_preserves_stdin_payload_with_projects(tmp_path, m
     )
     store = _make_store(tmp_path / "store")
     os.makedirs(os.path.join(store, "projects", "hookrepo"), exist_ok=True)
+    mi.resolve_project(store, cwd=repo, compile=True)
     _write_page(store, "hook-page", ["repo:hookrepo"], title="Hook Page")
 
     payload = json.dumps({"cwd": repo, "transcript_path": None})
@@ -501,3 +503,114 @@ def test_compile_rescues_a_newer_state_saved_into_the_view(tmp_path):
         assert "newer state saved in the view" in f.read()
     with open(os.path.join(view, "STATE.md"), encoding="utf-8") as f:
         assert "newer state saved in the view" in f.read()
+
+
+def test_compile_view_without_state_writes_placeholder_not_state_file(tmp_path):
+    repo = _make_repo(tmp_path / "myrepo")
+    store = _make_store(tmp_path / "store")
+
+    res = mi.resolve_project(store, cwd=repo, compile=True)
+
+    assert res["state"] == "ready"
+    assert not os.path.exists(os.path.join(store, "state", "myrepo.md"))
+    view_state = os.path.join(store, "views", "myrepo", "STATE.md")
+    assert os.path.isfile(view_state)
+    assert not os.path.islink(view_state)
+    with open(view_state, encoding="utf-8") as f:
+        assert "modified:" not in f.read()
+
+
+def test_compile_view_links_state_once_state_file_appears(tmp_path):
+    repo = _make_repo(tmp_path / "myrepo")
+    store = _make_store(tmp_path / "store")
+    mi.resolve_project(store, cwd=repo, compile=True)
+    view_state = os.path.join(store, "views", "myrepo", "STATE.md")
+    assert not os.path.islink(view_state)
+
+    os.makedirs(os.path.join(store, "state"), exist_ok=True)
+    state_path = os.path.join(store, "state", "myrepo.md")
+    original = _state("2026-10-27T02:00:00Z", "real saved state")
+    with open(state_path, "w", encoding="utf-8") as f:
+        f.write(original)
+
+    mi.compile_view(store, "myrepo")
+
+    with open(view_state, encoding="utf-8") as f:
+        assert "real saved state" in f.read()
+    with open(state_path, encoding="utf-8") as f:
+        assert f.read() == original
+
+
+def test_compile_view_never_changes_existing_state_file(tmp_path):
+    store = _make_store(tmp_path / "store")
+    os.makedirs(os.path.join(store, "state"))
+    real = os.path.join(store, "state", "myrepo.md")
+    original = _state("2026-10-27T02:00:00Z", "exact state")
+    with open(real, "w", encoding="utf-8") as f:
+        f.write(original)
+
+    mi.compile_view(store, "myrepo")
+    mi.compile_view(store, "myrepo")
+
+    with open(real, encoding="utf-8") as f:
+        assert f.read() == original
+
+
+def test_init_in_repo_without_state_leaves_no_state_file_and_resolves_ready(tmp_path):
+    home = tmp_path / "home"
+    (home / ".claude" / "projects").mkdir(parents=True)
+    store = tmp_path / "store"
+    (store / "pages").mkdir(parents=True)
+    (store / "layout.yml").write_text("layout: labels\n", encoding="utf-8")
+    repo = _make_repo(tmp_path / "myrepo")
+    env = os.environ.copy()
+    env.update(HOME=str(home), USERPROFILE=str(home), OKFMEM_STORE=str(store))
+    init_script = Path(__file__).resolve().parent.parent / "memory_init.py"
+
+    proc = subprocess.run(
+        [sys.executable, str(init_script), "--yes", "--store", str(store)],
+        env=env, cwd=repo, capture_output=True, text=True,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert not (store / "state").exists()
+    view_state = store / "views" / "myrepo" / "STATE.md"
+    assert view_state.is_file()
+    assert not view_state.is_symlink()
+    assert mi.resolve_project(str(store), cwd=repo)["state"] == "ready"
+
+
+def test_stop_hook_in_repo_without_view_creates_nothing(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path / "throwaway")
+    store = _make_store(tmp_path / "store")
+    payload = json.dumps({"cwd": repo, "transcript_path": None})
+    monkeypatch.setattr(sys, "stdin", type("Stdin", (), {"read": lambda self: payload})())
+
+    mc.main(["--store", store, "--stdin-hook", "--no-commit", "--today", "2026-10-26"])
+
+    assert not os.path.exists(os.path.join(store, "views", "throwaway"))
+    assert not os.path.exists(os.path.join(store, "state", "throwaway.md"))
+
+
+def test_make_view_state_link_never_writes_through_dangling_symlink_on_unlink_error(
+    tmp_path, monkeypatch
+):
+    store = _make_store(tmp_path / "store")
+    os.makedirs(os.path.join(store, "state"))
+    view_dir = os.path.join(store, "views", "myrepo")
+    os.makedirs(view_dir)
+    state_target = os.path.join(store, "state", "myrepo.md")
+    link_path = os.path.join(view_dir, "STATE.md")
+    try:
+        os.symlink(os.path.relpath(state_target, view_dir), link_path)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+
+    def _fail_unlink(_path):
+        raise OSError("busy")
+
+    monkeypatch.setattr(os, "unlink", _fail_unlink)
+
+    mi._make_view_state_link(store, view_dir, "myrepo")
+
+    assert not os.path.exists(state_target)

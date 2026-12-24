@@ -343,7 +343,7 @@ def refresh_pulled_views(store, res, attached):
         from memory_consolidate import _refresh_all_views
 
         for path in dict.fromkeys([store, *changed]):
-            _refresh_all_views(path, seed_state=False)
+            _refresh_all_views(path)
     except Exception:
         pass  # fail-open: a view refresh never fails a pull
 
