@@ -195,14 +195,43 @@ def test_identical_untracked_blocker_rebases_over_local_commit(tmp_path):
     assert os.path.exists(os.path.join(store, "local.txt"))
 
 
-def test_differing_untracked_blocker_is_kept_and_named(tmp_path):
+def test_differing_untracked_blocker_is_moved_to_displaced(tmp_path):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "new", "theirs", fname="state.md")
+    mine = os.path.join(store, "state.md")
+    with open(mine, "wb") as f:
+        f.write(b"mine\x00\xff")
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert res["conflict"] is False
+    assert _tracked(store, "state.md")
+    with open(mine, encoding="utf-8") as f:
+        assert f.read() == "theirs"
+    displaced_root = os.path.join(store, ".okfmem", "displaced")
+    stamps = os.listdir(displaced_root)
+    assert len(stamps) == 1
+    moved_copy = os.path.join(displaced_root, stamps[0], "state.md")
+    with open(moved_copy, "rb") as f:
+        assert f.read() == b"mine\x00\xff"
+    assert f".okfmem/displaced/{stamps[0]}" in res["reason"]
+
+
+def test_unmovable_untracked_blocker_is_kept_and_refuses_pull(tmp_path, monkeypatch):
+    import memory_sync as ms
+
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "new", "theirs", fname="state.md")
     mine = os.path.join(store, "state.md")
     with open(mine, "w", encoding="utf-8") as f:
         f.write("mine")
+
+    def fail_move(*_a, **_kw):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(ms.shutil, "move", fail_move)
     res = mp.pull_store(store)
     assert res["pulled"] is False
+    assert res["conflict"] is True
     assert "state.md" in res["reason"]
     assert "not a rebase conflict" in res["reason"]
     with open(mine, encoding="utf-8") as f:
@@ -210,16 +239,106 @@ def test_differing_untracked_blocker_is_kept_and_named(tmp_path):
     assert not _tracked(store, "state.md")
 
 
-def test_mid_rebase_store_skips_blocker_check_and_keeps_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("modified_line", ["modified: 2026-12-24\n", ""])
+def test_stub_state_untracked_blocker_is_replaced(tmp_path, modified_line):
     origin, store = _seed(tmp_path)
-    _advance_remote(tmp_path, origin, "new", "same", fname="state.md")
+    _advance_remote(tmp_path, origin, "new", "real state\n", fname="state/demo.md")
+    os.makedirs(os.path.join(store, "state"), exist_ok=True)
+    stub = (
+        "---\n"
+        "name: demo-state\n"
+        "description: Active-state snapshot for demo\n"
+        "type: state\n"
+        f"{modified_line}"
+        "---\n\n"
+        "# STATE — demo\n\n"
+    )
+    local_state = os.path.join(store, "state", "demo.md")
+    with open(local_state, "w", encoding="utf-8") as f:
+        f.write(stub)
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert res["conflict"] is False
+    assert _tracked(store, "state/demo.md")
+    with open(local_state, encoding="utf-8") as f:
+        assert f.read() == "real state\n"
+    assert not os.path.exists(os.path.join(store, ".okfmem", "displaced"))
+
+
+def test_unreadable_stub_state_is_not_treated_as_stub(tmp_path, monkeypatch):
+    import memory_sync as ms
+
+    missing = tmp_path / "state" / "demo.md"
+    assert ms._is_stub_state_file(str(missing), "state/demo.md") is False
+
+    missing.parent.mkdir(parents=True)
+    missing.write_text("# anything\n", encoding="utf-8")
+
+    def fail_open(*_a, **_kw):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr("builtins.open", fail_open)
+    assert ms._is_stub_state_file(str(missing), "state/demo.md") is False
+
+
+def test_untracked_archive_copy_differing_in_archived_on_is_moved(tmp_path):
+    origin, store = _seed(tmp_path)
+    theirs = "---\narchived_on: 2026-12-23\n---\nbody\n"
+    mine = "---\narchived_on: 2026-12-24\n---\nbody\n"
+    _advance_remote(tmp_path, origin, "new", theirs, fname="pages/archive/2026/note.md")
+    local_archive = os.path.join(store, "pages", "archive", "2026", "note.md")
+    os.makedirs(os.path.dirname(local_archive), exist_ok=True)
+    with open(local_archive, "w", encoding="utf-8") as f:
+        f.write(mine)
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert res["conflict"] is False
+    with open(local_archive, encoding="utf-8") as f:
+        assert f.read() == theirs
+    displaced_root = os.path.join(store, ".okfmem", "displaced")
+    stamps = os.listdir(displaced_root)
+    assert len(stamps) == 1
+    moved_copy = os.path.join(
+        displaced_root, stamps[0], "pages", "archive", "2026", "note.md"
+    )
+    with open(moved_copy, encoding="utf-8") as f:
+        assert f.read() == mine
+
+
+def test_pull_cli_prints_displaced_folder_and_exits_zero(tmp_path, monkeypatch, capsys):
+    import io
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "new", "theirs", fname="state.md")
+    with open(os.path.join(store, "state.md"), "w", encoding="utf-8") as f:
+        f.write("mine")
+    monkeypatch.setattr(sys, "argv", ["memory_pull.py", "--store", store, "--no-views", "--no-failed-notices"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    stamps = os.listdir(os.path.join(store, ".okfmem", "displaced"))
+    assert len(stamps) == 1
+    assert f".okfmem/displaced/{stamps[0]}" in out
+
+
+def test_mid_rebase_store_skips_blocker_check_and_keeps_files(tmp_path, monkeypatch):
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "new", "theirs", fname="state.md")
     mine = os.path.join(store, "state.md")
     with open(mine, "w", encoding="utf-8") as f:
-        f.write("same")
+        f.write("mine")
     monkeypatch.setattr(mp, "_rebase_in_progress", lambda _store: True)
     res = mp.pull_store(store)
     assert res["conflict"] is False
     assert "rebase is already in progress" in res["reason"]
+    assert os.path.exists(mine)
+    assert not os.path.exists(os.path.join(store, ".okfmem", "displaced"))
+    monkeypatch.setattr(ms, "_rebase_in_progress", lambda _store: True)
+    assert ms.clear_untracked_blockers(store) == ([], [], [])
     assert os.path.exists(mine)
 
 
@@ -237,13 +356,33 @@ def test_sync_drops_identical_untracked_blocker_before_commit(tmp_path):
     assert _tracked(store, "extra.txt")
 
 
-def test_sync_reports_differing_untracked_blocker(tmp_path):
+def test_sync_moves_differing_untracked_blocker(tmp_path):
     import memory_sync as ms
 
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "new", "theirs", fname="state.md")
     with open(os.path.join(store, "state.md"), "w", encoding="utf-8") as f:
         f.write("mine")
+    res = ms.sync_store(store, "msg")
+    assert res["conflict"] is False
+    assert _tracked(store, "state.md")
+    stamps = os.listdir(os.path.join(store, ".okfmem", "displaced"))
+    assert len(stamps) == 1
+    assert f".okfmem/displaced/{stamps[0]}" in res["reason"]
+
+
+def test_sync_reports_unmovable_untracked_blocker(tmp_path, monkeypatch):
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "new", "theirs", fname="state.md")
+    with open(os.path.join(store, "state.md"), "w", encoding="utf-8") as f:
+        f.write("mine")
+
+    def fail_move(*_a, **_kw):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(ms.shutil, "move", fail_move)
     res = ms.sync_store(store, "msg")
     assert res["committed"] is False
     assert "state.md" in res["reason"]

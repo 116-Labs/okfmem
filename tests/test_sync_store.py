@@ -31,6 +31,7 @@ def _config(repo):
 
 
 def _commit(repo, name, content):
+    os.makedirs(os.path.dirname(os.path.join(repo, name)), exist_ok=True)
     with open(os.path.join(repo, name), "w", encoding="utf-8") as f:
         f.write(content)
     _git(repo, "add", "-A")
@@ -245,3 +246,68 @@ def test_do_push_false_is_fully_offline_local_commit_only(tmp_path):
     # No network touched -> origin's advance still not integrated.
     with open(os.path.join(store, "a.txt"), encoding="utf-8") as f:
         assert f.read() == "1"
+
+
+def test_sync_moves_differing_untracked_blocker_without_committing_it(tmp_path):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "theirs", fname="state.md")
+
+    with open(os.path.join(store, "state.md"), "w", encoding="utf-8") as f:
+        f.write("mine")
+    with open(os.path.join(store, "local.txt"), "w", encoding="utf-8") as f:
+        f.write("keep")
+
+    res = ms.sync_store(store, "sync local")
+    assert res["conflict"] is False
+    assert res["committed"] is True
+    assert res["pushed"] is True
+    stamps = os.listdir(os.path.join(store, ".okfmem", "displaced"))
+    assert len(stamps) == 1
+    assert f".okfmem/displaced/{stamps[0]}" in res["reason"]
+    with open(os.path.join(store, ".okfmem", "displaced", stamps[0], "state.md"), encoding="utf-8") as f:
+        assert f.read() == "mine"
+    with open(os.path.join(store, "state.md"), encoding="utf-8") as f:
+        assert f.read() == "theirs"
+    assert _git(store, "ls-files", "--", ".okfmem").stdout.strip() == ""
+
+
+def test_sync_replaces_stub_state_blocker(tmp_path):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "real state\n", fname="state/demo.md")
+
+    os.makedirs(os.path.join(store, "state"), exist_ok=True)
+    with open(os.path.join(store, "state", "demo.md"), "w", encoding="utf-8") as f:
+        f.write(
+            "---\n"
+            "name: demo-state\n"
+            "description: Active-state snapshot for demo\n"
+            "type: state\n"
+            "modified: 2026-12-24\n"
+            "---\n\n"
+            "# STATE — demo\n\n"
+        )
+    with open(os.path.join(store, "local.txt"), "w", encoding="utf-8") as f:
+        f.write("keep")
+
+    res = ms.sync_store(store, "sync local")
+    assert res["conflict"] is False
+    assert res["committed"] is True
+    assert res["pushed"] is True
+    with open(os.path.join(store, "state", "demo.md"), encoding="utf-8") as f:
+        assert f.read() == "real state\n"
+    assert not os.path.exists(os.path.join(store, ".okfmem", "displaced"))
+
+
+def test_sync_mid_rebase_skips_blocker_check(tmp_path, monkeypatch):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "theirs", fname="state.md")
+    mine = os.path.join(store, "state.md")
+    with open(mine, "w", encoding="utf-8") as f:
+        f.write("mine")
+
+    monkeypatch.setattr(ms, "_rebase_in_progress", lambda _store: True)
+    res = ms.sync_store(store, "sync local")
+    assert res["committed"] is False
+    assert "rebase is already in progress" in res["reason"]
+    assert os.path.exists(mine)
+    assert not os.path.exists(os.path.join(store, ".okfmem", "displaced"))

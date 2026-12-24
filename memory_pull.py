@@ -125,6 +125,7 @@ def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
 
     lock = None
     registry_note = ""
+    moved = []
     try:
         # Short lock timeout: this may run on the SessionStart path and must
         # never make a session wait meaningfully long. A concurrent okfmem
@@ -186,7 +187,7 @@ def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
         # in-progress store is not ours to delete from.
         blocked = []
         if not _rebase_in_progress(store):
-            _, blocked = ms.clear_untracked_blockers(store)
+            _, blocked, moved = ms.clear_untracked_blockers(store)
         if blocked:
             res["conflict"] = True
             res["reason"] = ms.untracked_blocker_reason(blocked)
@@ -278,6 +279,9 @@ def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
         # Every return path above carries the failed pre-pull commit's cause.
         if registry_note:
             res["reason"] = f"{res['reason']} ({registry_note})"
+        if moved:
+            note = ms.displaced_note(moved)
+            res["reason"] = f"{res['reason']}\n{note}" if res["reason"] else note
 
 
 def _failed(reason):
