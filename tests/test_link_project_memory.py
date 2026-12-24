@@ -746,7 +746,8 @@ def test_flat_store_compiles_view_and_links_it(flat_env):
     view = os.path.join(flat_env["store"], "views", "myproj")
     assert os.path.realpath(_link_path(flat_env)) == os.path.realpath(view)
     assert os.path.isfile(os.path.join(view, "MEMORY.md"))
-    assert os.path.isfile(os.path.join(flat_env["store"], "state", "myproj.md"))
+    assert os.path.isfile(os.path.join(view, "STATE.md"))
+    assert not os.path.exists(os.path.join(flat_env["store"], "state", "myproj.md"))
     assert not os.path.exists(os.path.join(flat_env["store"], "projects"))
 
 

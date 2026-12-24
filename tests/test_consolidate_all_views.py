@@ -201,3 +201,22 @@ def test_verify_passes_when_pages_links_resolve(tmp_path):
     scan = mr.Scan(os.path.join(store, "views", "a"))
 
     assert scan.dangling == []
+
+
+def test_refresh_view_in_unlinked_repo_creates_no_view_or_state(tmp_path):
+    store = _make_store(tmp_path / "store")
+    throwaway = _make_repo(tmp_path / "throwaway")
+
+    mc._refresh_view(store, {"cwd": throwaway})
+
+    assert not os.path.exists(os.path.join(store, "views", "throwaway"))
+    assert not os.path.exists(os.path.join(store, "state", "throwaway.md"))
+
+
+def test_refresh_view_in_linked_repo_refreshes_view(two_views):
+    store, repo_a, _ = two_views
+    _write_page(store, "fresh-a", ["repo:a"])
+
+    mc._refresh_view(store, {"cwd": repo_a})
+
+    assert "pages/fresh-a.md" in _view(store, "a")

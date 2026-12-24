@@ -136,7 +136,11 @@ def _refresh_view(store, payload=None):
         from memory_init import resolve_project
         hook_cwd = payload.get("cwd") if isinstance(payload, dict) else None
         cwd = hook_cwd or os.getcwd()
-        compiled = resolve_project(store, cwd=cwd, compile=True).get("project")
+        resolved = resolve_project(store, cwd=cwd)
+        project = resolved.get("project")
+        view_path = resolved.get("view_path")
+        if project and view_path and os.path.isdir(view_path):
+            compiled = resolve_project(store, cwd=cwd, compile=True).get("project")
     except Exception:
         pass
     _refresh_all_views(store, skip=compiled)
@@ -160,7 +164,7 @@ def _view_context(store, reg, name):
     return _resolve_overrides(reg, None, name, None, [])
 
 
-def _refresh_all_views(store, skip=None, seed_state=True):
+def _refresh_all_views(store, skip=None):
     """Recompile every views/* dir except `skip`, the cwd's view already
     compiled: consolidate archives and relabels pages store-wide, so a view
     for a repo other than the cwd's goes stale (#142)."""
@@ -178,8 +182,7 @@ def _refresh_all_views(store, skip=None, seed_state=True):
         try:
             org, stack = _view_context(store, reg, name)
             compile_view(store, name, org=org, stack=stack,
-                         aliases=_resolve_aliases(reg, name), reg=reg,
-                         seed_state=seed_state)
+                         aliases=_resolve_aliases(reg, name), reg=reg)
         except Exception:
             continue
 
