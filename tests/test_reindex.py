@@ -800,3 +800,52 @@ def test_inventory_script_runs_from_a_copied_install(tmp_path):
     assert hit.returncode == 0, hit.stderr
     assert "# Memory inventory:" in hit.stdout
     assert "one.md" in hit.stdout
+
+
+def test_compile_view_includes_page_with_nested_metadata_labels(tmp_path):
+    import memory_init as mi
+
+    store = tmp_path / "store"
+    pages = store / "pages"
+    pages.mkdir(parents=True)
+    (store / "layout.yml").write_text("layout: labels\n", encoding="utf-8")
+    (pages / "nested-page.md").write_text(
+        "---\nname: nested-page\ndescription: \"nested desc\"\n"
+        "metadata:\n  type: project\n  labels:\n    - repo:demo\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+
+    mi.compile_view(str(store), "demo")
+    view_dir = str(store / "views" / "demo")
+    mem_text = (store / "views" / "demo" / "MEMORY.md").read_text(encoding="utf-8")
+    assert "nested-page.md" in mem_text
+
+
+def test_verify_flags_unlabeled_pages_in_pages_pool(tmp_path, capsys):
+    import memory_init as mi
+
+    store = tmp_path / "store"
+    pages = store / "pages"
+    pages.mkdir(parents=True)
+    (store / "layout.yml").write_text("layout: labels\n", encoding="utf-8")
+    (pages / "good.md").write_text(
+        "---\nname: good\nmetadata:\n  labels:\n    - repo:demo\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    unlabeled = pages / "lost.md"
+    unlabeled.write_text("---\nname: lost\n---\n\nbody\n", encoding="utf-8")
+
+    mi.compile_view(str(store), "demo")
+    view_dir = str(store / "views" / "demo")
+    assert mr.main(["--verify", view_dir]) == 1
+    out = capsys.readouterr().out
+    assert str(unlabeled) in out
+    assert "FAIL" in out
+
+    unlabeled.write_text(
+        "---\nname: lost\nlabels: [repo:demo]\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    mi.compile_view(str(store), "demo")
+    assert mr.main(["--verify", view_dir]) == 0
+

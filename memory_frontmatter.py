@@ -20,6 +20,8 @@ TOP_TYPE_RE = re.compile(r"^type:\s*(.*?)\s*$")
 CLOSE_RE = re.compile(r"(\r\n|\n)---[ \t]*(\r\n|\n|$)")
 FIELD_RE = re.compile(r"^([A-Za-z_][\w-]*):\s?(.*)$")
 LABELS_RE = re.compile(r"^labels:\s*(.*?)\s*$")
+ANY_LABELS_RE = re.compile(r"^([ \t]*)labels:\s*(.*?)\s*$")
+METADATA_RE = re.compile(r"^metadata:\s*$")
 BLOCK_ITEM_RE = re.compile(r"^\s+-(?:\s+(.*?))?\s*$|^-(?:\s+(.*?))?\s*$")
 LABEL_RE = re.compile(r"^(?:[a-z0-9_.-]+:)?[a-z0-9_.-]+$")
 LINK_RE = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s<>#]+\.md)(?:#[^)\s>]*)?>?\s*\)")
@@ -78,7 +80,9 @@ def normalize_label(raw):
 
 def _raw_labels(lines, i):
     """(raw items, index just past the field, ok) for the `labels:` line at i."""
-    value = LABELS_RE.match(lines[i]).group(1)
+    m_line = ANY_LABELS_RE.match(lines[i])
+    indent = m_line.group(1)
+    value = m_line.group(2)
     if value.startswith("["):
         if not value.endswith("]"):
             return [], i + 1, False
@@ -89,6 +93,8 @@ def _raw_labels(lines, i):
     items = []
     j = i + 1
     while j < len(lines):
+        if indent and not lines[j].startswith(indent):
+            break
         m = BLOCK_ITEM_RE.match(lines[j])
         if not m:
             break
@@ -100,6 +106,23 @@ def _raw_labels(lines, i):
 def _find_labels_line(lines):
     for i, ln in enumerate(lines):
         if LABELS_RE.match(ln):
+            return i
+    in_metadata = False
+    meta_indent = None
+    for i, ln in enumerate(lines):
+        if not in_metadata:
+            if METADATA_RE.match(ln):
+                in_metadata = True
+                meta_indent = None
+            continue
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        indent = len(ln) - len(ln.lstrip(" \t"))
+        if indent == 0:
+            break
+        if meta_indent is None:
+            meta_indent = indent
+        if indent == meta_indent and ANY_LABELS_RE.match(ln):
             return i
     return None
 
@@ -167,14 +190,15 @@ def merge_labels(text, new_labels, source="", warn=_warn):
                 warn(f"dropping invalid label {raw!r}")
         elif label not in merged:
             merged.append(label)
-    line = f"labels: [{', '.join(merged)}]"
-
     lines = text[body_start:body_end].split(eol)
     i = _find_labels_line(lines)
     if i is None:
         if not merged:
             return text
+        line = f"labels: [{', '.join(merged)}]"
         return text[:body_end] + line + eol + text[body_end:]
+    indent = ANY_LABELS_RE.match(lines[i]).group(1)
+    line = f"{indent}labels: [{', '.join(merged)}]"
     _raw, end, _ok = _raw_labels(lines, i)
     if lines[i:end] == [line]:
         return text

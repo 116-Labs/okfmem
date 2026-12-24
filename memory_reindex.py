@@ -368,6 +368,27 @@ def _view_pages_root(mem_dir):
     return os.path.join(os.path.normpath(os.path.abspath(mem_dir)), "pages")
 
 
+def _pool_pages_dir(mem_dir, pages_root):
+    """Return the store's `pages/` directory when scanning a view or `pages/`."""
+    if pages_root:
+        store_pages = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.realpath(mem_dir))),
+            "pages",
+        )
+        if os.path.isdir(store_pages):
+            return store_pages
+        if os.path.isdir(pages_root):
+            return pages_root
+        return None
+    real = os.path.realpath(mem_dir)
+    if os.path.basename(real) == "pages":
+        parent = os.path.dirname(real)
+        if (os.path.isfile(os.path.join(parent, "layout.yml"))
+                or os.path.isdir(os.path.join(parent, "views"))):
+            return mem_dir
+    return None
+
+
 class Scan(object):
     """Everything both modes need, collected in one pass over the dir."""
 
@@ -440,9 +461,26 @@ class Scan(object):
         self.duplicates = {t: sorted(s) for t, s in self.linked_from.items()
                            if len(s) > 1 and t in present and not is_index_name(t)}
 
+        self.unlabeled = []
+        pool_dir = _pool_pages_dir(mem_dir, pages_root)
+        if pool_dir:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from memory_frontmatter import find_frontmatter, parse_labels
+            for fname in page_files(pool_dir):
+                fpath = os.path.join(pool_dir, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        text = f.read()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                fm = find_frontmatter(text)
+                if not (fm and parse_labels(text, fm, warn=None)):
+                    self.unlabeled.append(fpath)
+
     @property
     def ok(self):
-        return not (self.dangling or self.orphans or self.orphan_indexes)
+        return not (self.dangling or self.orphans or self.orphan_indexes
+                    or self.unlabeled)
 
     def index_bytes(self, idx):
         return sum(self.costs[idx])
@@ -681,6 +719,7 @@ def verify_data(scan):
                       "syntax": d.syntax} for d in scan.dangling],
         "orphans": list(scan.orphans),
         "orphan_indexes": list(scan.orphan_indexes),
+        "unlabeled": list(scan.unlabeled),
         "duplicates": scan.duplicates,
         "external_refs": sum(len(v) for v in scan.external.values()),
         "ok": scan.ok,
@@ -697,6 +736,7 @@ def render_verify(data):
     out.append(f"- dangling: {len(data['dangling'])}")
     out.append(f"- orphans: {len(data['orphans'])}")
     out.append(f"- orphan indexes: {len(data['orphan_indexes'])}")
+    out.append(f"- unlabeled: {len(data['unlabeled'])}")
     if data["external_refs"]:
         out.append(f"- external/cross-dir refs (not checked): "
                    f"{data['external_refs']}")
@@ -723,6 +763,13 @@ def render_verify(data):
         out.append("## Orphan indexes (no other index points at them)")
         out.append("")
         for p in data["orphan_indexes"]:
+            out.append(f"- {p}")
+        out.append("")
+
+    if data["unlabeled"]:
+        out.append("## Unlabeled pages (in pages/, no usable labels)")
+        out.append("")
+        for p in data["unlabeled"]:
             out.append(f"- {p}")
         out.append("")
 
