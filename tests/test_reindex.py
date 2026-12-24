@@ -849,3 +849,36 @@ def test_verify_flags_unlabeled_pages_in_pages_pool(tmp_path, capsys):
     mi.compile_view(str(store), "demo")
     assert mr.main(["--verify", view_dir]) == 0
 
+
+def test_verify_flags_unlabeled_pages_when_run_on_pages_dir(tmp_path, capsys):
+    store = tmp_path / "store"
+    pages = store / "pages"
+    pages.mkdir(parents=True)
+    (store / "layout.yml").write_text("layout: labels\n", encoding="utf-8")
+    (pages / "good.md").write_text(
+        "---\nname: good\nlabels: [repo:demo]\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    unlabeled = pages / "lost.md"
+    unlabeled.write_text("---\nname: lost\n---\n\nbody\n", encoding="utf-8")
+
+    assert mr.main(["--verify", str(pages)]) == 1
+    out = capsys.readouterr().out
+    assert str(unlabeled) in out
+    assert "FAIL" in out
+
+
+def test_verify_flags_unlabeled_pages_via_pages_root_fallback(tmp_path, capsys):
+    root = tmp_path / "alt"
+    view_dir = root / "views" / "demo"
+    pages_root = view_dir / "pages"
+    pages_root.mkdir(parents=True)
+    (view_dir / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
+    unlabeled = pages_root / "lost.md"
+    unlabeled.write_text("---\nname: lost\n---\n\nbody\n", encoding="utf-8")
+
+    assert mr.main(["--verify", str(view_dir)]) == 1
+    out = capsys.readouterr().out
+    assert str(unlabeled) in out
+    assert "FAIL" in out
+

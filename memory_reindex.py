@@ -17,8 +17,9 @@ file size alone never shows it. Pages on disk are reported too, explicitly
 labelled non-context: they cost zero at session start.
 
 `--verify` walks **every** `MEMORY*.md`, accepts **both** pointer syntaxes, and
-reports dangling pointers *named with the index they came from* plus pages in no
-index at all. It exits non-zero when either is found, so it can gate a reindex.
+reports dangling pointers *named with the index they came from*, pages in no
+index at all, and pages in `pages/` with no usable labels. It exits non-zero
+when any is found, so it can gate a reindex.
 
 `--budget-check` counts pointer lines over the per-line character budget (#52)
 across every index -- the after-the-fact check for what slipped past
@@ -60,7 +61,7 @@ Usage:
 
 Exit codes:
   0  clean (or --report/--budget-check, which never fail on content)
-  1  --verify found dangling pointers and/or orphans
+  1  --verify found dangling pointers, orphans, and/or unlabeled pages
   2  usage error / target directory not found
 
 Pure stdlib, cross-platform, read-only.
@@ -869,7 +870,7 @@ def build_parser():
     p.add_argument("--report", action="store_true",
                    help="where the auto-loaded bytes sit (the default)")
     p.add_argument("--verify", action="store_true",
-                   help="link integrity; exits 1 on dangling/orphans")
+                   help="link integrity; exits 1 on dangling/orphans/unlabeled")
     p.add_argument("--budget-check", action="store_true", dest="budget_check",
                    help=f"pointer lines over the {POINTER_BUDGET_CHARS}-char "
                         "budget, across every index (advisory; exits 0)")
