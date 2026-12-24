@@ -1385,7 +1385,6 @@ def test_pull_writes_and_clears_rebase_marker_on_normal_rebase(
 def test_abandoned_okfmem_rebase_past_50_reflog_entries_is_recovered(
     tmp_path, monkeypatch, start_mid_rebase
 ):
-    import subprocess
     import time
     import memory_sync as ms
 
@@ -1396,12 +1395,7 @@ def test_abandoned_okfmem_rebase_past_50_reflog_entries_is_recovered(
     assert mp._rebase_in_progress(store)
 
     for i in range(55):
-        r = subprocess.run(
-            ["git", "-C", store, "update-ref", "-m",
-             f"{ms._REBASE_REFLOG_ACTION} (pick): step {i}", "HEAD", "HEAD"],
-            capture_output=True, text=True,
-        )
-        assert r.returncode == 0, r.stderr
+        _git(store, "commit", "--allow-empty", "-qm", f"step {i}")
 
     marker = _write_bound_marker(store, 99999999)
     monkeypatch.setattr(ms, "_pid_alive", lambda _pid: False)
@@ -1409,6 +1403,13 @@ def test_abandoned_okfmem_rebase_past_50_reflog_entries_is_recovered(
         old = time.time() - ms.LOCK_STALE_SECONDS - 60
         os.utime(marker, (old, old))
         os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
+
+    reflog = _git(store, "log", "-g", "--format=%gs", "HEAD").stdout.splitlines()
+    start_idx = next(
+        i for i, entry in enumerate(reflog)
+        if entry.startswith(f"{ms._REBASE_REFLOG_ACTION} (start):")
+    )
+    assert start_idx > 50, f"expected start entry past 50, got {start_idx}"
 
     res = mp.pull_store(store)
     assert res["pulled"] is True
