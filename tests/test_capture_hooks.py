@@ -561,7 +561,7 @@ def test_catch_up_and_status_invalidate_skipped_on_local_registry_change(
         "catchup_floor": "1970-01-01T00:00:00+00:00", "entries": {}
     }), encoding="utf-8")
     (store / "registry.json").write_text(json.dumps({"version": 1, "map": {}}), encoding="utf-8")
-    os.utime(store / "registry.json", (old, old))
+    os.utime(store / "registry.json", (old - 60, old - 60))
     skipped = store / ".okfmem" / "capture" / "skipped-unresolvable.json"
     skipped.write_text(json.dumps({"entries": {
         "claude-code:s1": {
@@ -569,7 +569,7 @@ def test_catch_up_and_status_invalidate_skipped_on_local_registry_change(
             "project": "repo-local",
             "size": transcript.stat().st_size,
             "transcript": str(transcript),
-            "updated": "2020-01-01T00:00:00+00:00",
+            "updated": mc.datetime.fromtimestamp(old, mc.timezone.utc).isoformat(),
         }
     }}), encoding="utf-8")
 
