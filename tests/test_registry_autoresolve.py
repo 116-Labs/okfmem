@@ -730,3 +730,18 @@ def test_write_registry_writes_overrides_to_registry_json_only_when_changed(tmp_
     shared = json.loads(_read(store, "registry.json"))
     assert shared["overrides"] == {"/local/r": "custom"}
     assert shared["map"] == {}
+
+
+def test_cmd_status_counts_merged_local_registry_roots(tmp_path, capsys, monkeypatch):
+    store = str(tmp_path / "store")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    _write(store, "registry.json", json.dumps({
+        "version": 1, "default_rule": "basename(git-root)", "map": {}, "overrides": {},
+    }))
+    mi.write_registry(store, {"map": {"/local/r": "r"}, "overrides": {}}, dry_run=False)
+    mi.cmd_status(store)
+    out = capsys.readouterr().out
+    assert "registry: 1 roots, 0 overrides" in out

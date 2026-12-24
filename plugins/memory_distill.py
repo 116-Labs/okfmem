@@ -71,7 +71,7 @@ if _ENGINE_ROOT not in sys.path:
 
 from adapters import agy, claude_code, codex, copilot, cursor  # noqa: E402
 try:
-    from memory_init import decode_root  # noqa: E402  (FS-probing decoder)
+    from memory_init import _load_registry, decode_root  # noqa: E402  (FS-probing decoder)
     # The single home for "which files are indexes, which are pages" and for
     # pointer parsing (#54/#56). Restating either predicate here is the defect
     # #57 exists to remove, so both are imported rather than reimplemented.
@@ -277,12 +277,9 @@ def _covered(phrase_tokens, page_sets):
 # project resolution: harness token -> store project name
 # ---------------------------------------------------------------------------
 def _load_registry_map(store):
-    try:
-        with open(os.path.join(store, "registry.json"), "r", encoding="utf-8") as f:
-            reg = json.load(f)
-        return reg.get("map", {}) if isinstance(reg, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    reg = _load_registry(os.path.join(store, "registry.json"))
+    reg_map = reg.get("map", {}) if isinstance(reg, dict) else {}
+    return reg_map if isinstance(reg_map, dict) else {}
 
 
 def store_project_for(harness, token, registry_map):

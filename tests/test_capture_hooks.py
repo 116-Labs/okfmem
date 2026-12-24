@@ -537,3 +537,54 @@ def test_status_reports_hook_configuration_verification_and_backlog(tmp_path, mo
         "capture hooks   configured; verified active; backlog 1",
         "capture skipped unresolved: project-a 2, project-b 1",
     ]
+
+
+def test_catch_up_and_status_invalidate_skipped_on_local_registry_change(
+    tmp_path, monkeypatch, isolated_home
+):
+    home = isolated_home
+    repo = tmp_path / "repo-local"
+    repo.mkdir()
+    transcript_dir = home / ".claude" / "projects" / mi.encode_root(str(repo))
+    transcript_dir.mkdir(parents=True)
+    transcript = transcript_dir / "s1.jsonl"
+    transcript.write_text(
+        json.dumps({"sessionId": "s1", "cwd": str(repo)}) + "\n", encoding="utf-8"
+    )
+    old = mc.time.time() - mc.CATCHUP_IDLE_S - 30
+    os.utime(transcript, (old, old))
+    store = tmp_path / "store"
+    (store / "pages").mkdir(parents=True)
+    ledger = store / ".okfmem" / "capture" / "ledger.json"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(json.dumps({
+        "catchup_floor": "1970-01-01T00:00:00+00:00", "entries": {}
+    }), encoding="utf-8")
+    (store / "registry.json").write_text(json.dumps({"version": 1, "map": {}}), encoding="utf-8")
+    os.utime(store / "registry.json", (old, old))
+    skipped = store / ".okfmem" / "capture" / "skipped-unresolvable.json"
+    skipped.write_text(json.dumps({"entries": {
+        "claude-code:s1": {
+            "cwd": str(repo),
+            "project": "repo-local",
+            "size": transcript.stat().st_size,
+            "transcript": str(transcript),
+            "updated": "2020-01-01T00:00:00+00:00",
+        }
+    }}), encoding="utf-8")
+
+    local_reg = store / ".okfmem" / "registry.local.json"
+    local_reg.write_text(json.dumps({"map": {str(repo): "canonical"}}), encoding="utf-8")
+
+    [hooks_line, *_] = mc.hook_status_lines(str(store))
+    assert hooks_line.endswith("backlog 1")
+
+    queued = []
+    monkeypatch.setattr(mc, "resolve_identity", lambda *_a, **_k: (
+        {"session": "s1", "project": "canonical", "cwd": str(repo), "harness": "claude-code"}, 100
+    ))
+    monkeypatch.setattr(mc, "enqueue", lambda _s, ident, _u, _t, _f, defer_until_existing=False:
+                        queued.append(ident["project"]))
+    monkeypatch.setattr(mc, "_spawn_or_log", lambda _s: True)
+    mc.trigger_catch_up(object(), str(store))
+    assert queued == ["canonical"]

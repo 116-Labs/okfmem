@@ -4348,9 +4348,8 @@ def cmd_status(store, show_all=False, project_filter=None):
                 )
         print(f"  {name:12} {path or 'not found'}   {wired}")
 
-    if os.path.exists(reg_path):
-        with open(reg_path) as f:
-            reg = json.load(f)
+    if os.path.exists(reg_path) or os.path.exists(_local_registry_path(store)):
+        reg = _load_registry(reg_path)
         print(
             f"\n  registry: {len(reg.get('map', {}))} roots, "
             f"{len(reg.get('overrides', {}))} overrides  ({reg_path})"

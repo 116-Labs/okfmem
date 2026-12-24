@@ -399,3 +399,16 @@ def test_module_has_no_network_imports():
     for banned in ("import requests", "import http", "import urllib",
                    "import socket", "anthropic", "openai"):
         assert banned not in src, f"unexpected network-capable import: {banned}"
+
+
+def test_load_registry_map_includes_local_registry(tmp_path):
+    store = tmp_path / "store"
+    (store / ".okfmem").mkdir(parents=True)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (store / "registry.json").write_text(json.dumps({"version": 1, "map": {}}), encoding="utf-8")
+    (store / ".okfmem" / "registry.local.json").write_text(
+        json.dumps({"map": {str(checkout): "canonical-project"}}), encoding="utf-8"
+    )
+    reg_map = md._load_registry_map(str(store))
+    assert md.store_project_for("claude-code", encode_root(str(checkout)), reg_map) == "canonical-project"
