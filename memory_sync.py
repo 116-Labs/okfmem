@@ -364,10 +364,13 @@ def clear_untracked_blockers(store, upstream="@{u}"):
     Deletes files identical to the incoming blob and readable `state/<name>.md`
     seed stubs; moves any other blocker byte-for-byte under
     `<store>/.okfmem/displaced/<UTC timestamp>/<rel_path>`. Returns
-    `(deleted, blocked, moved)` path lists, and `([], [], [])` mid-rebase or
-    when git state cannot be read.
+    `(deleted, blocked, moved)` path lists, and `([], [], [])` mid-rebase,
+    when `upstream` has no incoming commits, or when git state cannot be read.
     """
     if _rebase_in_progress(store):
+        return [], [], []
+    anc = _git(store, "merge-base", "--is-ancestor", upstream, "HEAD")
+    if anc.returncode != 1:
         return [], [], []
     other = _git(store, "ls-files", "-z", "--others", "--exclude-standard")
     tree = _git(store, "ls-tree", "-r", "-z", "--full-tree", upstream)

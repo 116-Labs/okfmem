@@ -559,3 +559,18 @@ def test_stdin_has_data_false_for_idle_pipe_true_for_written():
     finally:
         os.close(r)
         os.close(w)
+
+
+def test_ahead_only_pull_keeps_recreated_untracked_file(tmp_path):
+    origin, store = _seed(tmp_path)
+    _git(store, "rm", "-q", "a.txt")
+    _git(store, "commit", "-qm", "delete a.txt locally")
+    recreated = os.path.join(store, "a.txt")
+    with open(recreated, "w", encoding="utf-8") as f:
+        f.write("new local content")
+    res = mp.pull_store(store)
+    assert res["conflict"] is False
+    assert os.path.exists(recreated)
+    with open(recreated, encoding="utf-8") as f:
+        assert f.read() == "new local content"
+    assert not os.path.exists(os.path.join(store, ".okfmem", "displaced"))

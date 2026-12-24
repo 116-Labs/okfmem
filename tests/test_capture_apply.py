@@ -359,3 +359,23 @@ def test_moved_transcript_with_a_different_first_line_fails_the_attempt_and_is_n
     saved = json.loads(Path(path).read_text())
     assert saved["status"] == "queued" and "sess-1" in saved["error"]
     assert Path(saved["transcript"]) == Path(job["transcript"]) and new.read_bytes() == before
+
+
+def test_update_that_changes_nothing_with_displaced_notice_advances_ledger(env, monkeypatch):
+    job = env.make([page("runner", "update")])
+    real = ms.sync_store
+
+    def noop_with_notice(store, message, **kwargs):
+        kwargs["prepare"](store)
+        return {
+            "committed": False,
+            "pushed": False,
+            "reason": f"{ms.NO_CHANGES_REASON}\nmoved 1 untracked file to .okfmem/displaced/20260101T000000Z",
+            "push_error": None,
+        }
+
+    monkeypatch.setattr(ms, "sync_store", noop_with_notice)
+    mc.apply_result(env.store, job)
+    monkeypatch.setattr(ms, "sync_store", real)
+    assert job["status"] == "skipped" and "nothing to write" in job["outcome"]
+    assert ledger_offset(env) == 10 and env.commits() == ["seed"]

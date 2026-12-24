@@ -1706,8 +1706,10 @@ def _commit_phase(store, job, journal):
             raise ApplyDeferred(res.get("reason") or "store sync did not run")
         raise CaptureError(res.get("reason") or "store sync did not prepare writes")
     wrote = any(e.get("outcome") == "written" for e in journal["files"])
-    if wrote and not res["committed"] and res.get("reason") != ms.NO_CHANGES_REASON:
-        raise ApplyDeferred(res.get("reason") or "store sync did not commit capture")
+    reason = res.get("reason") or ""
+    no_changes = reason == ms.NO_CHANGES_REASON or reason.startswith(f"{ms.NO_CHANGES_REASON}\n")
+    if wrote and not res["committed"] and not no_changes:
+        raise ApplyDeferred(reason or "store sync did not commit capture")
     journal["sha"] = res["sha"] if res["committed"] else None
     journal["pushed"] = bool(res["pushed"])
     if res.get("push_error"):
