@@ -24,7 +24,9 @@ Fail-open contract (this is the part #16's SessionStart hook depends on):
     reported; `okfmem pull` run manually exits 1 so a human notices and
     resolves the store by hand. Besides a failed caller-supplied token (below),
     this is the ONLY non-zero exit case.
-  - No upstream configured, or already up to date: clean no-op, exit 0.
+  - No upstream configured: if the remote has the same branch sharing
+    history, connect it and pull (can exit 1 on a conflict); otherwise clean
+    no-op, exit 0. Already up to date: clean no-op, exit 0.
   - `$OKFMEM_GIT_TOKEN` (the --store store) and `$OKFMEM_GIT_TOKEN_<NAME>` (an
     attached store) authenticate HTTPS through a one-shot credential helper
     (#140). A fetch that fails with one exits 1 with one line naming the store;
@@ -54,6 +56,7 @@ import json
 import os
 import re
 import select
+import shlex
 import subprocess
 import sys
 import time
@@ -798,7 +801,7 @@ def _ensure_okfmem_ignored(store):
 
 def record_pull_health(store, res, now=None):
     """Write <store>/.okfmem/health.json after a pull; lock-skips change nothing (#319)."""
-    if not isinstance(res, dict):
+    if not isinstance(res, dict) or not store or not str(store).strip():
         return None
     reason_raw = (res.get("reason") or "").strip()
     if "holds the lock" in reason_raw:
@@ -868,6 +871,8 @@ def stale_store_notice(store, label=None, now=None):
     """Return a one-line notice when <store> has failed for >24h (#319), rate-limited
     to once a day (once a week with no remote) via <store>/.okfmem/nudge_stale."""
     try:
+        if not store or not str(store).strip():
+            return None
         store = os.path.abspath(os.path.expanduser(store))
         okfmem_dir = os.path.join(store, ".okfmem")
         health_path = os.path.join(okfmem_dir, "health.json")
@@ -912,7 +917,8 @@ def stale_store_notice(store, label=None, now=None):
         age_str = _format_age(age_secs)
         reason = (data.get("reason") or "pull failed").splitlines()[0].strip()
         prefix = f"okfmem pull [{label}]" if label else "okfmem pull"
-        cmd = f"okfmem pull --store {store}" if label else "okfmem pull"
+        quoted = subprocess.list2cmdline([store]) if os.name == "nt" else shlex.quote(store)
+        cmd = f"okfmem pull --store {quoted}"
         return (f"{prefix}: store has not updated for {age_str} ({reason}). "
                 f"Run `{cmd}` to inspect.")
     except Exception:
@@ -1008,15 +1014,17 @@ def main():
         say(f"okfmem pull: {res['reason']}")
     stale = stale_store_notice(args.store)
     if stale:
-        say(stale)
+        say(stale, failed=True)
     attached = pull_attached(args.store)
     for a, r in attached:
-        record_pull_health(a["path"], r)
         if not args.quiet or r.get("auth_failed") or r.get("token_clash"):
             say(f"okfmem pull [{a['name']}]: {r['reason']}")
+        if not a.get("path"):
+            continue
+        record_pull_health(a["path"], r)
         a_stale = stale_store_notice(a["path"], label=a["name"])
         if a_stale:
-            say(a_stale)
+            say(a_stale, failed=True)
 
     if not args.no_views:
         refresh_pulled_views(args.store, res, attached)

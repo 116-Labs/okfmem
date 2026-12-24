@@ -895,8 +895,11 @@ def test_stale_store_notice_hook_mode_json(tmp_path, monkeypatch, capsys):
     assert exc.value.code == 0
     doc = _json.loads(capsys.readouterr().out)
     ctx = doc["hookSpecificOutput"]["additionalContext"]
+    sys_msg = doc["systemMessage"]
     assert "2 days" in ctx
-    assert "okfmem pull" in ctx
+    assert "okfmem pull --store" in ctx
+    assert "2 days" in sys_msg
+    assert "okfmem pull --store" in sys_msg
 
 
 def test_stale_store_notice_no_remote_once_a_week(tmp_path):
@@ -997,4 +1000,70 @@ def test_attached_store_stale_notice_in_own_line(tmp_path, monkeypatch, capsys):
         mp.main()
     assert exc.value.code == 0
     out = capsys.readouterr().out.strip().splitlines()
-    assert any("[team]" in line and "okfmem pull" in line for line in out)
+    assert any("[team]" in line and "okfmem pull --store" in line for line in out)
+
+
+def test_stale_store_notice_quotes_store_path_with_spaces(tmp_path):
+    import json as _json
+    from datetime import datetime, timedelta, timezone
+
+    store = str(tmp_path / "team store")
+    os.makedirs(os.path.join(store, ".okfmem"), exist_ok=True)
+    failing_since = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    with open(os.path.join(store, ".okfmem", "health.json"), "w", encoding="utf-8") as f:
+        _json.dump({"last_ok": None, "failing_since": failing_since, "reason": "offline"}, f)
+
+    notice = mp.stale_store_notice(store)
+    assert notice is not None
+    assert "okfmem pull --store " in notice
+    assert f"'{store}'" in notice or f'"{store}"' in notice
+
+
+def test_main_ignores_okfmem_dir_in_store_without_gitignore(tmp_path, monkeypatch):
+    _origin, store = _seed(tmp_path)
+    monkeypatch.setattr(mp, "pull_attached", lambda *a, **k: [])
+    monkeypatch.setattr(mp, "unlinked_repo_notice", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "check_inbox_nudge", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["okfmem", "--quiet", "--store", store])
+
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    assert os.path.isfile(os.path.join(store, ".okfmem", "health.json"))
+    assert _git(store, "status", "--porcelain").stdout.strip() == ""
+
+
+def test_main_skips_empty_attached_path_for_health_and_notice(tmp_path, monkeypatch):
+    _origin, home = _seed(tmp_path)
+    cwd_dir = tmp_path / "project"
+    cwd_dir.mkdir()
+    _git(str(cwd_dir), "init", "-q")
+    monkeypatch.chdir(cwd_dir)
+
+    monkeypatch.setattr(
+        mp,
+        "pull_attached",
+        lambda *a, **k: [
+            (
+                {"name": "?", "path": "", "remote": None},
+                {
+                    "pulled": False,
+                    "up_to_date": False,
+                    "conflict": False,
+                    "offline": False,
+                    "auth_failed": False,
+                    "reason": "could not read attached stores",
+                },
+            )
+        ],
+    )
+    monkeypatch.setattr(mp, "unlinked_repo_notice", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "check_inbox_nudge", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["okfmem", "--quiet", "--store", home])
+
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    assert not (cwd_dir / ".okfmem").exists()
