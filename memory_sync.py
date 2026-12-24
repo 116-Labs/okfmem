@@ -77,6 +77,7 @@ PUSH_RACE_ATTEMPTS = 3
 GIT_LOCK_STALE_SECONDS = 3600  # 1 hour; git holds its own locks for seconds
 _GIT_LOCK_NAMES = ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "shallow.lock")
 _REBASE_MARKER = "okfmem-rebase"
+_REBASE_START_WINDOW_SECONDS = 120
 
 
 def _git(store, *args, env=None, timeout=120, encoding=None, binary=False):
@@ -300,13 +301,8 @@ def _acquire_lock(store, timeout=60):
         time.sleep(0.5)
 
 
-def _rebase_in_progress(store):
-    """True if `store` is mid-rebase (a human hand-resolving a conflict).
-    Resolves the real git dir so a worktree `.git` *file* is handled too,
-    falling back to `<store>/.git` for a normal clone. Mirrors
-    `memory_pull._rebase_in_progress` — duplicated rather than imported to
-    avoid a circular import (`memory_pull` imports this module for the
-    shared `_git`/lock helpers)."""
+def _active_rebase_dir(store):
+    """Path to `rebase-merge` or `rebase-apply` if `store` is mid-rebase."""
     git_dir = None
     gd = _git(store, "rev-parse", "--git-dir")
     if gd.returncode == 0 and gd.stdout.strip():
@@ -315,24 +311,90 @@ def _rebase_in_progress(store):
             git_dir = os.path.join(store, git_dir)
     if git_dir is None:
         git_dir = os.path.join(store, ".git")
-    return os.path.isdir(os.path.join(git_dir, "rebase-merge")) or os.path.isdir(
-        os.path.join(git_dir, "rebase-apply")
-    )
+    for name in ("rebase-merge", "rebase-apply"):
+        candidate = os.path.join(git_dir, name)
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def _rebase_in_progress(store):
+    """True if `store` is mid-rebase (a human hand-resolving a conflict).
+    Resolves the real git dir so a worktree `.git` *file* is handled too,
+    falling back to `<store>/.git` for a normal clone. Mirrors
+    `memory_pull._rebase_in_progress` — duplicated rather than imported to
+    avoid a circular import (`memory_pull` imports this module for the
+    shared `_git`/lock helpers)."""
+    return _active_rebase_dir(store) is not None
 
 
 def _rebase_marker_path(store):
     return os.path.join(_git_dir(store), _REBASE_MARKER)
 
 
-def _write_rebase_marker(store):
+def _write_rebase_marker(store, onto_ref=None):
     path = _rebase_marker_path(store)
     if not os.path.isdir(os.path.dirname(path)):
         return
+    head = _git(store, "rev-parse", "HEAD")
+    if head.returncode != 0 or not head.stdout.strip():
+        return
+    sym = _git(store, "symbolic-ref", "-q", "HEAD")
+    head_name = sym.stdout.strip() if sym.returncode == 0 and sym.stdout.strip() else "detached HEAD"
+    onto = None
+    if onto_ref:
+        r = _git(store, "rev-parse", onto_ref)
+        if r.returncode == 0 and r.stdout.strip():
+            onto = r.stdout.strip()
+    meta = {"orig_head": head.stdout.strip(), "head_name": head_name, "onto": onto}
     try:
         with open(path, "w", encoding="utf-8") as f:
             f.write(f"{os.getpid()} {time.time()}\n")
+            f.write(json.dumps(meta) + "\n")
     except OSError:
         pass
+
+
+def _read_rebase_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _marker_matches_rebase(marker, rebase_dir):
+    """Prove `marker` belongs to `rebase_dir` before aborting (#318)."""
+    try:
+        with open(marker, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        if len(lines) < 2:
+            return False
+        meta = json.loads(lines[1])
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    orig_head = meta.get("orig_head")
+    head_name = meta.get("head_name")
+    if not orig_head or not head_name:
+        return False
+    if _read_rebase_file(os.path.join(rebase_dir, "orig-head")) != orig_head:
+        return False
+    if _read_rebase_file(os.path.join(rebase_dir, "head-name")) != head_name:
+        return False
+    onto = meta.get("onto")
+    if onto is not None and _read_rebase_file(os.path.join(rebase_dir, "onto")) != onto:
+        return False
+    try:
+        marker_mtime = os.path.getmtime(marker)
+        orig_path = os.path.join(rebase_dir, "orig-head")
+        rebase_mtime = os.path.getmtime(orig_path)
+    except OSError:
+        return False
+    if rebase_mtime - marker_mtime > _REBASE_START_WINDOW_SECONDS:
+        return False
+    return True
 
 
 def _remove_rebase_marker(store):
@@ -373,9 +435,13 @@ def clear_stale_git_state(store):
     abandoned = alive is False or (alive is None and age is not None and age > LOCK_STALE_SECONDS)
     if not abandoned:
         return
-    if _rebase_in_progress(store):
-        abort = _git(store, "rebase", "--abort")
-        if abort.returncode == 0 or not _rebase_in_progress(store):
+    rebase_dir = _active_rebase_dir(store)
+    if rebase_dir is not None:
+        if _marker_matches_rebase(marker, rebase_dir):
+            abort = _git(store, "rebase", "--abort")
+            if abort.returncode == 0 or not _rebase_in_progress(store):
+                _remove_rebase_marker(store)
+        else:
             _remove_rebase_marker(store)
     else:
         _remove_rebase_marker(store)
@@ -901,7 +967,7 @@ def _integrate_upstream(store, before_commit=True):
         "resolve ~/okfmem-store by hand;"
         + suffix
     )
-    _write_rebase_marker(store)
+    _write_rebase_marker(store, onto_ref="@{u}")
     try:
         rb = _git(store, "rebase", "--autostash", "@{u}")
         if rb.returncode != 0:
@@ -916,7 +982,8 @@ def _integrate_upstream(store, before_commit=True):
                 _git(store, "stash", "pop")
                 return False, moved, conflict_msg
     finally:
-        _remove_rebase_marker(store)
+        if not _rebase_in_progress(store):
+            _remove_rebase_marker(store)
     return True, moved, ""
 
 

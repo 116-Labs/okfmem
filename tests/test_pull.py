@@ -1131,20 +1131,18 @@ def _current_branch(repo):
     return _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
 
 
-def _start_mid_rebase(store):
-    _git(store, "fetch", "-q")
-    script = (
-        "import sys; p=sys.argv[1]; "
-        "t=open(p, encoding='utf-8').read(); "
-        "open(p, 'w', encoding='utf-8').write(t.replace('pick ', 'edit ', 1))"
-    )
-    env = {**os.environ, "GIT_SEQUENCE_EDITOR": f"{sys.executable} -c \"{script}\""}
-    r = subprocess.run(
-        ["git", "rebase", "--autostash", "-i", "@{u}"],
-        cwd=store, capture_output=True, text=True, env=env,
-    )
-    assert r.returncode == 0, r.stderr
-    assert mp._rebase_in_progress(store)
+def _write_bound_marker(store, pid):
+    import json
+    rebase_dir = os.path.join(store, ".git", "rebase-merge")
+    with open(os.path.join(rebase_dir, "orig-head"), encoding="utf-8") as f:
+        orig_head = f.read().strip()
+    with open(os.path.join(rebase_dir, "head-name"), encoding="utf-8") as f:
+        head_name = f.read().strip()
+    marker = os.path.join(store, ".git", "okfmem-rebase")
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write(f"{pid}\n")
+        f.write(json.dumps({"orig_head": orig_head, "head_name": head_name, "onto": None}) + "\n")
+    return marker
 
 
 def test_stale_index_lock_removed_and_pull_exits_zero(tmp_path, monkeypatch):
@@ -1203,7 +1201,12 @@ def test_young_index_lock_stays_and_reason_names_lock_not_conflict(tmp_path):
     assert "conflict" not in res["reason"].lower()
 
 
-def test_abandoned_okfmem_rebase_dead_pid_aborted_and_pull_continues(tmp_path):
+def test_abandoned_okfmem_rebase_dead_pid_aborted_and_pull_continues(
+    tmp_path, start_mid_rebase
+):
+    import time
+    import memory_sync as ms
+
     origin, store = _seed(tmp_path)
     _commit(store, "b.txt", "1")
     _git(store, "push", "-q", "origin", "HEAD")
@@ -1212,10 +1215,13 @@ def test_abandoned_okfmem_rebase_dead_pid_aborted_and_pull_continues(tmp_path):
     with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
         f.write("wip")
 
-    _start_mid_rebase(store)
-    marker = os.path.join(store, ".git", "okfmem-rebase")
-    with open(marker, "w", encoding="utf-8") as f:
-        f.write(f"{_dead_pid()}\n")
+    start_mid_rebase(store)
+    assert mp._rebase_in_progress(store)
+    marker = _write_bound_marker(store, _dead_pid())
+    if os.name == "nt":
+        old = time.time() - ms.LOCK_STALE_SECONDS - 60
+        os.utime(marker, (old, old))
+        os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
 
     res = mp.pull_store(store)
     assert res["pulled"] is True
@@ -1228,18 +1234,19 @@ def test_abandoned_okfmem_rebase_dead_pid_aborted_and_pull_continues(tmp_path):
         assert f.read() == "remote"
 
 
-def test_abandoned_okfmem_rebase_windows_age_fallback(tmp_path, monkeypatch):
+def test_abandoned_okfmem_rebase_windows_age_fallback(
+    tmp_path, monkeypatch, start_mid_rebase
+):
     import time
     import memory_sync as ms
 
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
     _commit(store, "d.txt", "local")
-    _start_mid_rebase(store)
+    start_mid_rebase(store)
+    assert mp._rebase_in_progress(store)
 
-    marker = os.path.join(store, ".git", "okfmem-rebase")
-    with open(marker, "w", encoding="utf-8") as f:
-        f.write("12345\n")
+    marker = _write_bound_marker(store, 12345)
     monkeypatch.setattr(ms, "_pid_alive", lambda _pid: None)
 
     young = mp.pull_store(store)
@@ -1249,22 +1256,125 @@ def test_abandoned_okfmem_rebase_windows_age_fallback(tmp_path, monkeypatch):
 
     old = time.time() - ms.LOCK_STALE_SECONDS - 60
     os.utime(marker, (old, old))
+    os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
     res = mp.pull_store(store)
     assert res["pulled"] is True
     assert not mp._rebase_in_progress(store)
 
 
-def test_rebase_without_marker_is_left_alone(tmp_path):
+def test_rebase_without_marker_is_left_alone(tmp_path, start_mid_rebase):
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
     _commit(store, "d.txt", "local")
-    _start_mid_rebase(store)
+    start_mid_rebase(store)
+    assert mp._rebase_in_progress(store)
 
     res = mp.pull_store(store)
     assert res["pulled"] is False
     assert res["conflict"] is False
     assert "rebase is already in progress" in res["reason"]
     assert mp._rebase_in_progress(store)
+
+
+def test_orphan_marker_does_not_abort_later_manual_rebase(
+    tmp_path, start_mid_rebase
+):
+    import time
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+
+    marker = os.path.join(store, ".git", "okfmem-rebase")
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write(f"{_dead_pid()}\n")
+    if os.name == "nt":
+        old = time.time() - ms.LOCK_STALE_SECONDS - 60
+        os.utime(marker, (old, old))
+
+    start_mid_rebase(store)
+    assert mp._rebase_in_progress(store)
+    with open(os.path.join(store, "d.txt"), "w", encoding="utf-8") as f:
+        f.write("uncommitted manual resolution")
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is False
+    assert "rebase is already in progress" in res["reason"]
+    assert mp._rebase_in_progress(store)
+    with open(os.path.join(store, "d.txt"), encoding="utf-8") as f:
+        assert f.read() == "uncommitted manual resolution"
+
+
+def test_pull_keeps_marker_when_abort_is_blocked_by_index_lock(
+    tmp_path, monkeypatch
+):
+    import time
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "remote", "REMOTE", fname="a.txt")
+    _commit(store, "a.txt", "LOCAL")
+
+    real_safe_git = mp._safe_git
+    lock = os.path.join(store, ".git", "index.lock")
+
+    def locking_safe_git(s, *args, **kwargs):
+        if args[:2] == ("rebase", "--abort"):
+            with open(lock, "w", encoding="utf-8") as f:
+                f.write("")
+        return real_safe_git(s, *args, **kwargs)
+
+    monkeypatch.setattr(mp, "_safe_git", locking_safe_git)
+    res = mp.pull_store(store)
+    assert res["conflict"] is True
+    assert mp._rebase_in_progress(store)
+    marker = ms._rebase_marker_path(store)
+    assert os.path.exists(marker)
+
+    os.remove(lock)
+    monkeypatch.setattr(mp, "_safe_git", real_safe_git)
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: False)
+    if os.name == "nt":
+        old = time.time() - ms.LOCK_STALE_SECONDS - 60
+        os.utime(marker, (old, old))
+        os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
+
+    retry = mp.pull_store(store)
+    assert retry["conflict"] is True
+    assert not mp._rebase_in_progress(store)
+    assert not os.path.exists(marker)
+
+
+def test_pull_writes_and_clears_rebase_marker_on_normal_rebase(
+    tmp_path, monkeypatch
+):
+    import json
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "remote", "2", fname="b.txt")
+    _commit(store, "c.txt", "local")
+
+    real_safe_git = mp._safe_git
+    seen = []
+
+    def spying_safe_git(s, *args, **kwargs):
+        if "pull" in args and "--rebase" in args:
+            marker = ms._rebase_marker_path(s)
+            assert os.path.exists(marker)
+            lines = open(marker, encoding="utf-8").read().splitlines()
+            meta = json.loads(lines[1])
+            assert meta["orig_head"]
+            assert meta["head_name"]
+            seen.append(meta)
+        return real_safe_git(s, *args, **kwargs)
+
+    monkeypatch.setattr(mp, "_safe_git", spying_safe_git)
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert len(seen) == 1
+    assert not os.path.exists(ms._rebase_marker_path(store))
 
 
 def test_real_content_conflict_still_exits_one(tmp_path, monkeypatch):

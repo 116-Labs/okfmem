@@ -438,7 +438,8 @@ def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
                                      "(rebase undone).")
                     return res
         finally:
-            ms._remove_rebase_marker(store)
+            if not _rebase_in_progress(store):
+                ms._remove_rebase_marker(store)
         res["pulled"] = True
         res["reason"] = "rebased onto remote."
         return res
