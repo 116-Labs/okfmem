@@ -1145,6 +1145,7 @@ def _write_bound_marker(store, pid):
     return marker
 
 
+@pytest.mark.os_real
 def test_stale_index_lock_removed_and_pull_exits_zero(tmp_path, monkeypatch):
     import time
     origin, store = _seed(tmp_path)
@@ -1166,6 +1167,7 @@ def test_stale_index_lock_removed_and_pull_exits_zero(tmp_path, monkeypatch):
         assert f.read() == "2"
 
 
+@pytest.mark.os_real
 def test_stale_refs_lock_removed_and_pull_succeeds(tmp_path):
     import time
     origin, store = _seed(tmp_path)
@@ -1186,6 +1188,7 @@ def test_stale_refs_lock_removed_and_pull_succeeds(tmp_path):
         assert f.read() == "2"
 
 
+@pytest.mark.os_real
 def test_young_index_lock_stays_and_reason_names_lock_not_conflict(tmp_path):
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "adv", "2")
@@ -1201,6 +1204,7 @@ def test_young_index_lock_stays_and_reason_names_lock_not_conflict(tmp_path):
     assert "conflict" not in res["reason"].lower()
 
 
+@pytest.mark.os_real
 def test_abandoned_okfmem_rebase_dead_pid_aborted_and_pull_continues(
     tmp_path, start_mid_rebase
 ):
@@ -1215,7 +1219,7 @@ def test_abandoned_okfmem_rebase_dead_pid_aborted_and_pull_continues(
     with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
         f.write("wip")
 
-    start_mid_rebase(store)
+    start_mid_rebase(store, reflog_action=ms._REBASE_REFLOG_ACTION)
     assert mp._rebase_in_progress(store)
     marker = _write_bound_marker(store, _dead_pid())
     if os.name == "nt":
@@ -1234,6 +1238,7 @@ def test_abandoned_okfmem_rebase_dead_pid_aborted_and_pull_continues(
         assert f.read() == "remote"
 
 
+@pytest.mark.os_real
 def test_abandoned_okfmem_rebase_windows_age_fallback(
     tmp_path, monkeypatch, start_mid_rebase
 ):
@@ -1243,7 +1248,7 @@ def test_abandoned_okfmem_rebase_windows_age_fallback(
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
     _commit(store, "d.txt", "local")
-    start_mid_rebase(store)
+    start_mid_rebase(store, reflog_action=ms._REBASE_REFLOG_ACTION)
     assert mp._rebase_in_progress(store)
 
     marker = _write_bound_marker(store, 12345)
@@ -1262,6 +1267,7 @@ def test_abandoned_okfmem_rebase_windows_age_fallback(
     assert not mp._rebase_in_progress(store)
 
 
+@pytest.mark.os_real
 def test_rebase_without_marker_is_left_alone(tmp_path, start_mid_rebase):
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
@@ -1276,22 +1282,18 @@ def test_rebase_without_marker_is_left_alone(tmp_path, start_mid_rebase):
     assert mp._rebase_in_progress(store)
 
 
+@pytest.mark.os_real
 def test_orphan_marker_does_not_abort_later_manual_rebase(
-    tmp_path, start_mid_rebase
+    tmp_path, monkeypatch, start_mid_rebase
 ):
-    import time
     import memory_sync as ms
 
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
     _commit(store, "d.txt", "local")
 
-    marker = os.path.join(store, ".git", "okfmem-rebase")
-    with open(marker, "w", encoding="utf-8") as f:
-        f.write(f"{_dead_pid()}\n")
-    if os.name == "nt":
-        old = time.time() - ms.LOCK_STALE_SECONDS - 60
-        os.utime(marker, (old, old))
+    ms._write_rebase_marker(store)
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: False)
 
     start_mid_rebase(store)
     assert mp._rebase_in_progress(store)
@@ -1306,6 +1308,7 @@ def test_orphan_marker_does_not_abort_later_manual_rebase(
         assert f.read() == "uncommitted manual resolution"
 
 
+@pytest.mark.os_real
 def test_pull_keeps_marker_when_abort_is_blocked_by_index_lock(
     tmp_path, monkeypatch
 ):
@@ -1346,6 +1349,7 @@ def test_pull_keeps_marker_when_abort_is_blocked_by_index_lock(
     assert not os.path.exists(marker)
 
 
+@pytest.mark.os_real
 def test_pull_writes_and_clears_rebase_marker_on_normal_rebase(
     tmp_path, monkeypatch
 ):
@@ -1377,6 +1381,7 @@ def test_pull_writes_and_clears_rebase_marker_on_normal_rebase(
     assert not os.path.exists(ms._rebase_marker_path(store))
 
 
+@pytest.mark.os_real
 def test_real_content_conflict_still_exits_one(tmp_path, monkeypatch):
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "remote", "REMOTE", fname="a.txt")

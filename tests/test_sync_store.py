@@ -540,6 +540,7 @@ def test_push_never_uses_force_flags(tmp_path, monkeypatch):
         assert "-f" not in args
 
 
+@pytest.mark.os_real
 def test_sync_clears_stale_locks_before_staging(tmp_path):
     import time
     origin, store = _seed(tmp_path)
@@ -569,6 +570,7 @@ def test_sync_clears_stale_locks_before_staging(tmp_path):
         assert f.read() == "2"
 
 
+@pytest.mark.os_real
 def test_sync_aborts_abandoned_okfmem_rebase_before_staging(
     tmp_path, start_mid_rebase
 ):
@@ -584,7 +586,7 @@ def test_sync_aborts_abandoned_okfmem_rebase_before_staging(
     with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
         f.write("wip")
 
-    start_mid_rebase(store)
+    start_mid_rebase(store, reflog_action=ms._REBASE_REFLOG_ACTION)
     assert ms._rebase_in_progress(store)
 
     p = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -615,6 +617,7 @@ def test_sync_aborts_abandoned_okfmem_rebase_before_staging(
         assert f.read() == "remote"
 
 
+@pytest.mark.os_real
 def test_sync_keeps_marker_when_abort_is_blocked_by_index_lock(
     tmp_path, monkeypatch
 ):
@@ -654,6 +657,7 @@ def test_sync_keeps_marker_when_abort_is_blocked_by_index_lock(
     assert not os.path.exists(marker)
 
 
+@pytest.mark.os_real
 def test_sync_writes_and_clears_rebase_marker_on_normal_rebase(
     tmp_path, monkeypatch
 ):

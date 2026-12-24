@@ -80,13 +80,15 @@ def start_mid_rebase(tmp_path):
         f"{shlex.quote(editor_script.as_posix())}"
     )
 
-    def _start(store):
+    def _start(store, reflog_action=None):
         fetch = subprocess.run(
             ["git", "-C", store, "fetch", "-q"],
             capture_output=True, text=True,
         )
         assert fetch.returncode == 0, fetch.stderr
         env = {**os.environ, "GIT_SEQUENCE_EDITOR": editor_cmd}
+        if reflog_action:
+            env["GIT_REFLOG_ACTION"] = reflog_action
         r = subprocess.run(
             ["git", "rebase", "--autostash", "-i", "@{u}"],
             cwd=store, capture_output=True, text=True, env=env,

@@ -77,6 +77,7 @@ PUSH_RACE_ATTEMPTS = 3
 GIT_LOCK_STALE_SECONDS = 3600  # 1 hour; git holds its own locks for seconds
 _GIT_LOCK_NAMES = ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "shallow.lock")
 _REBASE_MARKER = "okfmem-rebase"
+_REBASE_REFLOG_ACTION = "okfmem-rebase"
 _REBASE_START_WINDOW_SECONDS = 120
 
 
@@ -363,7 +364,21 @@ def _read_rebase_file(path):
         return None
 
 
-def _marker_matches_rebase(marker, rebase_dir):
+def _rebase_started_by_okfmem(store):
+    """True when HEAD's most recent rebase-start reflog entry is okfmem's."""
+    r = _git(store, "log", "-g", "-n", "50", "--format=%gs", "HEAD")
+    if r.returncode != 0:
+        return False
+    prefix = f"{_REBASE_REFLOG_ACTION} (start):"
+    for line in r.stdout.splitlines():
+        if line.startswith(prefix):
+            return True
+        if " (start):" in line:
+            return False
+    return False
+
+
+def _marker_matches_rebase(store, marker, rebase_dir):
     """Prove `marker` belongs to `rebase_dir` before aborting (#318)."""
     try:
         with open(marker, "r", encoding="utf-8") as f:
@@ -394,7 +409,7 @@ def _marker_matches_rebase(marker, rebase_dir):
         return False
     if rebase_mtime - marker_mtime > _REBASE_START_WINDOW_SECONDS:
         return False
-    return True
+    return _rebase_started_by_okfmem(store)
 
 
 def _remove_rebase_marker(store):
@@ -437,7 +452,7 @@ def clear_stale_git_state(store):
         return
     rebase_dir = _active_rebase_dir(store)
     if rebase_dir is not None:
-        if _marker_matches_rebase(marker, rebase_dir):
+        if _marker_matches_rebase(store, marker, rebase_dir):
             abort = _git(store, "rebase", "--abort")
             if abort.returncode == 0 or not _rebase_in_progress(store):
                 _remove_rebase_marker(store)
@@ -969,7 +984,13 @@ def _integrate_upstream(store, before_commit=True):
     )
     _write_rebase_marker(store, onto_ref="@{u}")
     try:
-        rb = _git(store, "rebase", "--autostash", "@{u}")
+        rb = _git(
+            store,
+            "rebase",
+            "--autostash",
+            "@{u}",
+            env={"GIT_REFLOG_ACTION": _REBASE_REFLOG_ACTION},
+        )
         if rb.returncode != 0:
             if not _finish_rebase_with_autoresolve(store, prefer_local=True):
                 _git(store, "rebase", "--abort")

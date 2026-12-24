@@ -393,8 +393,12 @@ def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
 
         ms._write_rebase_marker(store)
         try:
+            rebase_env = {
+                **(auth_env or {}),
+                "GIT_REFLOG_ACTION": ms._REBASE_REFLOG_ACTION,
+            }
             rb = _safe_git(store, *auth_args, "pull", "--rebase", "--autostash",
-                           timeout=timeout, env=auth_env)
+                           timeout=timeout, env=rebase_env)
             if rb.returncode != 0:
                 if not ms._has_unmerged_paths(store):
                     if _rebase_in_progress(store):
