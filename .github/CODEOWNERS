@@ -11,9 +11,10 @@
 #
 # Syntax: <path pattern>  <@owner ...>   (last matching line wins)
 
-# Repo guards: CI, branch policy, gaal's profile and skills.
+# Repo guards: CI, branch policy, Toran's profile (/.gaal/ is its old folder).
 /.github/ @s-annam
 /.gaal/ @s-annam
+/.toran/ @s-annam
 
 # Agent instructions and harness config: what an agent working here reads and runs.
 /AGENTS.md @s-annam
@@ -36,7 +37,7 @@
 /okfmem-statusline.sh @s-annam
 /okfmem-statusline.ps1 @s-annam
 
-# Engine modules that push, pull or delete in a user's store.
-/memory_sync.py @s-annam
-/memory_pull.py @s-annam
+# The engine module that deletes a user's store and hooks. memory_sync.py and
+# memory_pull.py are not owned, so Toran can merge a reviewed change to them;
+# scripts/vet_pr.py still holds an outside PR that touches them for a person.
 /memory_uninstall.py @s-annam

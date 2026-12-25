@@ -39,8 +39,8 @@ Try changes against a throwaway store: `OKFMEM_STORE=/tmp/okfmem-test okfmem <cm
 **Outside pull requests.** CI on a first pull request from a fork waits for
 approval. `scripts/vet_pr.py` checks the account and the diff: when both pass
 (an established account with merged work elsewhere, a small diff that stays off
-the `.github/CODEOWNERS` paths), CI is approved automatically and the PR gets a
-comment saying why. Otherwise the PR is labelled `needs-human` and a maintainer
+the `.github/CODEOWNERS` paths and the sync modules), CI is approved
+automatically and the PR gets a comment saying why. Otherwise the PR is labelled `needs-human` and a maintainer
 approves CI by hand. Spam pull requests are closed and labelled `invalid`.
 
 ## Cutting a release (maintainers)
