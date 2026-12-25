@@ -1,7 +1,7 @@
 ---
 name: okfmem-release
-description: Cut an okfmem release with scripts/release.sh — propose the version bump, draft the release notes, open the release PR, and after the merge tag and publish it, each write confirmed after a dry run. Maintainer-only; use when asked to release, cut a version, or tag okfmem.
-allowed-tools: Bash(scripts/release.sh status), Bash(scripts/release.sh prepare:*), Bash(scripts/release.sh publish:*), Bash(gh pr view:*), Bash(gh pr checks:*), Bash(gh release view:*), Bash(gh release list:*)
+description: Cut an okfmem release with scripts/release.sh — propose the version bump, run the darwin gate on this Mac, draft the release notes, open the release PR, and after the merge tag and publish it, each write confirmed after a dry run. Maintainer-only; use when asked to release, cut a version, or tag okfmem.
+allowed-tools: Bash(scripts/release.sh status), Bash(scripts/release.sh prepare:*), Bash(scripts/release.sh publish:*), Bash(gh pr view:*), Bash(gh pr checks:*), Bash(gh release view:*), Bash(gh release list:*), Bash(git fetch:*), Bash(git worktree:*), Bash(python3 scripts/gate_test.py), Bash(gh pr create:*)
 ---
 
 # /okfmem-release — cut an okfmem release
@@ -22,6 +22,33 @@ If it says "nothing to release", stop and say so. Otherwise propose the version 
 with the reason in one line: a `!` or `BREAKING` commit → major, any `feat` → minor, otherwise
 patch. Ask the maintainer to confirm it or name another version. Also propose a short title,
 3 to 6 words naming the headline changes (for example `find, MCP server, team stores`).
+
+## 1b. The darwin gate, on this Mac
+
+PRs gate on Linux only, so the full suite runs once on a real Mac before each release. Run it
+on a Mac at `origin/main`'s head, the commit `prepare` branches from, in a throwaway worktree.
+Run it again if `main` moves before `prepare`.
+
+```bash
+git fetch -q origin main
+wt=$(mktemp -d)/okfmem-darwin && git worktree add -q --detach "$wt" origin/main
+(cd "$wt" && OKFMEM_TEST_SLICE=full python3 scripts/gate_test.py)
+git worktree remove --force "$wt"
+```
+
+Its first line must read `gate_test: slice=full platform=darwin`. Record the commit and the
+result in the report (step 5). On a failure:
+
+1. Check the same test on Linux first: the PR's Linux gate on `main`, or CI's
+   `build (ubuntu-latest)`. If it fails there too, the problem is on `main`: stop and report it.
+2. Fix a darwin-only failure in the code, not by skipping the test, and add a test that fails
+   without the fix. Ship it as its own PR: a `fix/darwin-<topic>` branch from `origin/main`, one
+   commit with a `fix(<area>):` subject that names the darwin failure, opened with
+   `gh pr create --body-file <file>` and a body that quotes the failing line. Run this section
+   again once it merges, before `prepare`.
+3. If it cannot be fixed in this release, stop before `prepare`. Ask the maintainer whether to
+   hold the release, or to ship it with a filed `bug` issue labelled `macos` that names the
+   failure and the commit.
 
 ## 2. Draft the notes
 
@@ -74,5 +101,6 @@ vX.Y.Z with `isLatest: true`, and `git rev-parse vX.Y.Z^{commit}` is the commit 
 
 ## 5. Report
 
-At most 5 lines: the version and title, the PR, the release URL, and the follow-up. Machines
-pick it up with `okfmem update`, and any open `needs-check` issue can now name this release.
+At most 5 lines: the version and title, the darwin gate's commit and result, the PR, the
+release URL, and the follow-up. Machines pick it up with `okfmem update`, and any open
+`needs-check` issue can now name this release.
