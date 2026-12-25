@@ -102,6 +102,139 @@ def _rebase_in_progress(store):
             or os.path.isdir(os.path.join(git_dir, "rebase-apply")))
 
 
+def _parse_json_dict(text):
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _extract_local_registry_additions(base_reg, target_reg):
+    """Return (added_map, added_stores) present in target_reg vs base_reg."""
+    base_map = base_reg.get("map") if isinstance(base_reg.get("map"), dict) else {}
+    target_map = target_reg.get("map") if isinstance(target_reg.get("map"), dict) else {}
+    added_map = {k: v for k, v in target_map.items() if base_map.get(k) != v}
+
+    base_stores = base_reg.get("stores") if isinstance(base_reg.get("stores"), list) else []
+    target_stores = target_reg.get("stores") if isinstance(target_reg.get("stores"), list) else []
+    base_by_name = {
+        e["name"].casefold(): e
+        for e in base_stores
+        if isinstance(e, dict) and isinstance(e.get("name"), str)
+    }
+    added_stores = [
+        e for e in target_stores
+        if isinstance(e, dict) and isinstance(e.get("name"), str)
+        and base_by_name.get(e["name"].casefold()) != e
+    ]
+    return added_map, added_stores
+
+
+def _save_local_registry_additions(store, added_map, added_stores, prefer_existing=False):
+    """Merge added map/stores entries into <store>/.okfmem/registry.local.json."""
+    if not added_map and not added_stores:
+        return
+    import memory_init as mi
+
+    local_existing = mi._load_local_registry(store)
+    existing_map = dict(local_existing.get("map")) if isinstance(local_existing.get("map"), dict) else {}
+    if prefer_existing:
+        local_map = dict(added_map)
+        local_map.update(existing_map)
+    else:
+        local_map = existing_map
+        local_map.update(added_map)
+    local_new = {"map": dict(sorted(local_map.items()))}
+    if added_stores or isinstance(local_existing.get("stores"), list):
+        if prefer_existing:
+            local_new["stores"] = mi._merge_stores(added_stores, local_existing.get("stores"))
+        else:
+            local_new["stores"] = mi._merge_stores(local_existing.get("stores"), added_stores)
+    mi._write_local_registry(store, local_new, dry_run=False)
+
+
+def _shared_registry_differs(base_reg, target_reg):
+    """True when any shared key (overrides, version, default_rule, layout, etc.) differs."""
+    if base_reg.get("version", 1) != target_reg.get("version", 1):
+        return True
+    if (base_reg.get("default_rule", "basename(git-root)")
+            != target_reg.get("default_rule", "basename(git-root)")):
+        return True
+    keys = (set(base_reg.keys()) | set(target_reg.keys())) - {"map", "stores", "version", "default_rule"}
+    return any(base_reg.get(k) != target_reg.get(k) for k in keys)
+
+
+def _migrate_dirty_registry(store):
+    """Move dirty map/stores edits from registry.json to registry.local.json."""
+    head_out = _safe_git(store, "show", "HEAD:registry.json")
+    if head_out.returncode != 0:
+        return
+    head_reg = _parse_json_dict(head_out.stdout)
+    reg_path = os.path.join(store, "registry.json")
+    try:
+        with open(reg_path, "r", encoding="utf-8") as f:
+            work_reg = _parse_json_dict(f.read())
+    except OSError:
+        return
+    if head_reg is None or work_reg is None:
+        return
+    added_map, added_stores = _extract_local_registry_additions(head_reg, work_reg)
+    if not added_map and not added_stores:
+        return
+    _save_local_registry_additions(store, added_map, added_stores)
+    if "map" in head_reg:
+        work_reg["map"] = head_reg["map"]
+    else:
+        work_reg.pop("map", None)
+    if "stores" in head_reg:
+        work_reg["stores"] = head_reg["stores"]
+    else:
+        work_reg.pop("stores", None)
+    if work_reg == head_reg:
+        _safe_git(store, "reset", "-q", "HEAD", "--", "registry.json")
+        _safe_git(store, "checkout", "--", "registry.json")
+    else:
+        with open(reg_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(work_reg, indent=2) + "\n")
+
+
+def _reset_registry_only_unpushed(store):
+    """If every unpushed commit changes only registry.json (and no shared key),
+    move added map/stores to registry.local.json and reset HEAD to merge-base."""
+    rev_list = _safe_git(store, "rev-list", "@{u}..HEAD")
+    if rev_list.returncode != 0 or not rev_list.stdout.strip():
+        return
+    commits = rev_list.stdout.strip().splitlines()
+    for c in commits:
+        dt = _safe_git(store, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", c)
+        if dt.returncode != 0:
+            return
+        files = set(dt.stdout.strip().splitlines())
+        if files != {"registry.json"}:
+            return
+    mb = _safe_git(store, "merge-base", "@{u}", "HEAD")
+    if mb.returncode != 0 or not mb.stdout.strip():
+        return
+    base_sha = mb.stdout.strip()
+    base_out = _safe_git(store, "show", f"{base_sha}:registry.json")
+    if base_out.returncode != 0:
+        return
+    head_out = _safe_git(store, "show", "HEAD:registry.json")
+    base_reg = _parse_json_dict(base_out.stdout)
+    head_reg = _parse_json_dict(head_out.stdout) if head_out.returncode == 0 else None
+    if base_reg is None or head_reg is None:
+        return
+    if _shared_registry_differs(base_reg, head_reg):
+        return
+    added_map, added_stores = _extract_local_registry_additions(base_reg, head_reg)
+    _save_local_registry_additions(store, added_map, added_stores, prefer_existing=True)
+    rs = _safe_git(store, "reset", "--soft", base_sha)
+    if rs.returncode == 0:
+        _safe_git(store, "reset", "-q", "HEAD", "--", "registry.json")
+        _safe_git(store, "checkout", "--", "registry.json")
+
+
 def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
     """Fetch + integrate remote changes into `store`. Returns a dict:
 
@@ -159,21 +292,26 @@ def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
         # edit becomes a normal commit that rebases cleanly over upstream.
         # Never while a human is mid-rebase: `add` would mark a conflicted
         # registry.json resolved (the guard below skips the pull itself).
-        reg_st = _safe_git(store, "status", "--porcelain", "--", "registry.json")
-        if (reg_st.returncode == 0 and reg_st.stdout.strip()
-                and not _rebase_in_progress(store)):
-            add = _safe_git(store, "add", "--", "registry.json")
-            commit = None
-            if add.returncode == 0:
-                commit = _safe_git(store, "commit", "-m",
-                                   "chore(registry): update registry.json",
-                                   "--", "registry.json")
-            if commit is None or commit.returncode != 0:
-                _safe_git(store, "reset", "-q", "--", "registry.json")
-                failed = add if commit is None else commit
-                detail = (failed.stderr or failed.stdout or "").strip()
-                registry_note = ("could not commit the pending registry.json"
-                                 + (f": {detail.splitlines()[0]}" if detail else ""))
+        if not _rebase_in_progress(store):
+            reg_st = _safe_git(store, "status", "--porcelain", "--", "registry.json")
+            if reg_st.returncode == 0 and reg_st.stdout.strip():
+                _migrate_dirty_registry(store)
+                reg_st = _safe_git(store, "status", "--porcelain", "--", "registry.json")
+            if reg_st.returncode == 0 and reg_st.stdout.strip():
+                add = _safe_git(store, "add", "--", "registry.json")
+                commit = None
+                if add.returncode == 0:
+                    commit = _safe_git(store, "commit", "-m",
+                                       "chore(registry): update registry.json",
+                                       "--", "registry.json")
+                if commit is None or commit.returncode != 0:
+                    _safe_git(store, "reset", "-q", "--", "registry.json")
+                    failed = add if commit is None else commit
+                    detail = (failed.stderr or failed.stdout or "").strip()
+                    registry_note = ("could not commit the pending registry.json"
+                                     + (f": {detail.splitlines()[0]}" if detail else ""))
+            if not registry_note:
+                _reset_registry_only_unpushed(store)
 
         local = _safe_git(store, "rev-parse", "HEAD")
         if local.returncode == 0 and local.stdout.strip() == upstream.stdout.strip():

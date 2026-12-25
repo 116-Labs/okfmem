@@ -449,7 +449,7 @@ By default, the store is created at `~/okfmem-store`. To put it elsewhere, set `
 
 ### Attached team stores
 
-A team can share memory without sharing anyone's personal store. Clone the team's store next to your own, then list it under `stores` in your home store's `registry.json`:
+A team can share memory without sharing anyone's personal store. Clone the team's store next to your own, then list it under `stores` in your home store's git-ignored `.okfmem/registry.local.json` (which holds this machine's `map` of local git roots and `stores`; shared settings `overrides`, `version`, `default_rule`, and `layout` stay in `registry.json`, and `map`/`stores` already in `registry.json` remain readable with local entries winning):
 
 ```json
 { "stores": [ { "name": "team", "path": "~/okfmem-team", "remote": "<org>/team-memory" } ] }
