@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -1436,8 +1437,8 @@ def test_status_counts_a_recorded_session_once_and_its_dismiss_command_settles_i
     assert "backlog 0" in first and summary == "capture skipped unresolved: unknown 1"
     command = hint.split("`")[1]
     assert f"--upto {path.stat().st_size} --outcome skipped" in command
-    # Default store, so the command names none; tmp paths here hold no spaces to unquote.
-    argv = command.replace('"', "").split()
+    # Default store, so the command names none. A path with a space is double-quoted.
+    argv = [quoted or bare for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', command)]
     assert argv[:2] == ["okfmem", "capture"] and mc.main(argv[2:]) == 0
     assert len(mc.hook_status_lines(str(cap.store))) == 1
 
