@@ -115,6 +115,7 @@ rebuildable, git-ignored local SQLite FTS cache (`*.db`) — never committed.
   Collapse the branch to a single commit before it reaches the queue.
 - CI (`.github/workflows/ci.yml`) runs the leak gate (hard), then ruff + pytest (advisory /
   skip-if-absent). The leak gate must pass.
-- `main` requires a green `verify` check **and 1 approving review from a Code Owner**
-  (`.github/CODEOWNERS`). Solo owner can't self-approve, so merges own PRs via admin bypass
-  until a co-maintainer joins; then the approval rule binds everyone.
+- `main` requires a green `verify` check **and 1 approving review**, from a Code Owner when the
+  PR touches a `.github/CODEOWNERS` path; elsewhere Toran's reviewer can give it. Solo owner
+  can't self-approve, so merges own PRs via admin bypass until a co-maintainer joins; then the
+  approval rule binds everyone.

@@ -210,6 +210,11 @@ def test_sensitive_paths_cover_every_codeowners_pattern():
         assert vet_pr.is_sensitive(sample), pattern
 
 
+def test_sync_modules_stay_sensitive_without_an_owner():
+    assert vet_pr.is_sensitive("memory_sync.py")
+    assert vet_pr.is_sensitive("memory_pull.py")
+
+
 def test_comment_check_shares_the_pr_spam_patterns():
     text = "Contact me on WhatsApp +1 555 0100 to recover your wallet"
     reason = vet_pr.comment_spam_reason(text, _iso(400), NOW)

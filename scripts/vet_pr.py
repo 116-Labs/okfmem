@@ -52,11 +52,13 @@ SPAM_PATTERNS: list[re.Pattern[str]] = [
     )
 ]
 
-# Mirrors .github/CODEOWNERS (a test keeps them in step), plus the issue's globs so a
-# new launcher or installer is sensitive before CODEOWNERS learns its name.
+# Holds every .github/CODEOWNERS path (a test checks that), plus the sync modules, which
+# are not owned but push and pull a user's store, and the issue's globs so a new launcher
+# or installer is sensitive before CODEOWNERS learns its name.
 SENSITIVE_PATHS: tuple[str, ...] = (
     "/.github/",
     "/.gaal/",
+    "/.toran/",
     "/AGENTS.md",
     "/CLAUDE.md",
     "/.claude/",
