@@ -5,7 +5,7 @@ on PATH, so nothing reaches GitHub. The fake logs every call and answers the
 check-runs query with $GH_CI.
 """
 import os
-import re
+import shlex
 import shutil
 import signal
 import stat
@@ -440,28 +440,35 @@ def test_gate_dry_run_prints_steps_and_preserves_record(repo):
     assert record.read_text() == original_record
 
 
-def test_prepare_skip_mac_gate_dry_run_and_hand_finish_use_combined_body(repo):
+def _extract_body_file(stdout: str) -> Path:
+    for line in stdout.splitlines():
+        if "--body-file" in line:
+            words = shlex.split(line.lstrip().removeprefix("+").lstrip())
+            return Path(words[words.index("--body-file") + 1])
+    raise AssertionError(f"--body-file not found in:\n{stdout}")
+
+
+@pytest.mark.parametrize("tmp_subdir", ["plain", "with space"])
+def test_prepare_skip_mac_gate_dry_run_and_hand_finish_use_combined_body(repo, tmp_subdir):
     record = _gate_record(repo["work"])
     record.unlink()
+    tmpdir = repo["tmp"] / tmp_subdir
+    tmpdir.mkdir()
     dry = rel(repo, "prepare", "minor", "--notes", str(repo["notes"]),
               "--skip-mac-gate", "hotfix for linux", "--dry-run",
-              env={"TMPDIR": str(repo["tmp"])})
+              env={"TMPDIR": str(tmpdir)})
     assert dry.returncode == 0, dry.stderr
-    dry_match = re.search(r"--body-file (\S+)", dry.stdout)
-    assert dry_match, dry.stdout
-    dry_body = Path(dry_match.group(1))
-    assert dry_body.parent == repo["tmp"]
+    dry_body = _extract_body_file(dry.stdout)
+    assert dry_body.parent == tmpdir
     assert dry_body.name.startswith("okfmem-pr-body-v0.3.0.")
     assert not dry_body.exists()
 
     hand = rel(repo, "prepare", "minor", "--notes", str(repo["notes"]),
                "--skip-mac-gate", "hotfix for linux",
-               env={"TMPDIR": str(repo["tmp"])})
+               env={"TMPDIR": str(tmpdir)})
     assert hand.returncode == 0, hand.stderr
-    hand_match = re.search(r"--body-file (\S+)", hand.stdout)
-    assert hand_match, hand.stdout
-    hand_body = Path(hand_match.group(1))
-    assert hand_body.parent == repo["tmp"]
+    hand_body = _extract_body_file(hand.stdout)
+    assert hand_body.parent == tmpdir
     assert hand_body.name.startswith("okfmem-pr-body-v0.3.0.")
     assert hand_body != dry_body
     assert "hotfix for linux" in hand_body.read_text()
