@@ -10,6 +10,7 @@ gates:
   - name: test
     command: python3 scripts/gate_test.py
     required: true
+gates_platforms: [linux]
 preflight:
   - name: leaks
     command: python3 scripts/check-leaks.py
