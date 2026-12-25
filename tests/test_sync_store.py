@@ -271,6 +271,27 @@ def test_sync_moves_differing_untracked_blocker_without_committing_it(tmp_path):
     assert _git(store, "ls-files", "--", ".okfmem").stdout.strip() == ""
 
 
+def test_sync_pushes_changed_page_with_ignored_local_registry(tmp_path):
+    origin, store = _seed(tmp_path)
+    _commit(store, ".gitignore", ".okfmem-sync.lock\n.okfmem/\n")
+    _commit(store, "pages/demo.md", "# Original\n")
+    _git(store, "push", "-q", "origin", "HEAD")
+    local_dir = tmp_path / "store" / ".okfmem"
+    local_dir.mkdir()
+    registry = local_dir / "registry.local.json"
+    registry.write_text("{}", encoding="utf-8")
+    page = tmp_path / "store" / "pages" / "demo.md"
+    page.write_text("# Updated\n", encoding="utf-8")
+
+    res = ms.sync_store(store, "update page")
+
+    assert res["committed"] is True, res["reason"]
+    assert res["pushed"] is True, res["push_error"]
+    assert _git(origin, "show", "HEAD:pages/demo.md").stdout == "# Updated\n"
+    assert _git(store, "ls-files", "--", ".okfmem").stdout == ""
+    assert registry.read_text(encoding="utf-8") == "{}"
+
+
 def test_sync_replaces_stub_state_blocker(tmp_path):
     origin, store = _seed(tmp_path)
     _advance_remote(tmp_path, origin, "adv", "real state\n", fname="state/demo.md")

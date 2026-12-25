@@ -1259,7 +1259,11 @@ def _registry_shell(mapping, overrides):
     }
 
 
-def _load_registry(path):
+def _local_registry_path(store):
+    return os.path.join(store, ".okfmem", "registry.local.json")
+
+
+def _load_shared_registry(path):
     """Read an existing registry.json, tolerating absence or corruption.
     Always returns a dict with at least 'map' and 'overrides' keys."""
     if not os.path.exists(path):
@@ -1276,6 +1280,49 @@ def _load_registry(path):
         # A malformed registry shouldn't wedge init -- treat as empty and let
         # the merge rebuild from local symlinks + whatever we can preserve.
         return {"map": {}, "overrides": {}}
+
+
+def _load_local_registry(store):
+    """Read <store>/.okfmem/registry.local.json, treating missing or broken as {}."""
+    path = _local_registry_path(store)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, ValueError, OSError):
+        return {}
+
+
+def _merge_stores(shared_stores, local_stores):
+    """Merge store lists so local entries win by case-insensitive name."""
+    shared_list = shared_stores if isinstance(shared_stores, list) else []
+    local_list = local_stores if isinstance(local_stores, list) else []
+    local_names = {
+        e["name"].casefold()
+        for e in local_list
+        if isinstance(e, dict) and isinstance(e.get("name"), str)
+    }
+    return list(local_list) + [
+        e for e in shared_list
+        if not (isinstance(e, dict) and isinstance(e.get("name"), str)
+                and e["name"].casefold() in local_names)
+    ]
+
+
+def _load_registry(path):
+    """Read registry.json and overlay <store>/.okfmem/registry.local.json."""
+    shared = _load_shared_registry(path)
+    store = os.path.dirname(path) or "."
+    local = _load_local_registry(store)
+    if isinstance(local.get("map"), dict):
+        merged_map = dict(shared["map"]) if isinstance(shared.get("map"), dict) else {}
+        merged_map.update(local["map"])
+        shared["map"] = dict(sorted(merged_map.items()))
+    if isinstance(local.get("stores"), list):
+        shared["stores"] = _merge_stores(shared.get("stores"), local.get("stores"))
+    return shared
 
 
 def _is_windows_path(p):
@@ -1386,11 +1433,65 @@ def _merge_registry(existing, derived, home=None):
     return merged
 
 
+def _ensure_local_dir_ignored(store):
+    """Keep .okfmem/ git-ignored via info/exclude when .gitignore lacks it."""
+    if not os.path.exists(os.path.join(store, ".git")):
+        return
+    try:
+        chk = subprocess.run(
+            ["git", "-C", store, "check-ignore", "-q", ".okfmem/registry.local.json"],
+            capture_output=True, text=True, check=False,
+        )
+        if chk.returncode == 0:
+            return
+        gp = subprocess.run(
+            ["git", "-C", store, "rev-parse", "--git-path", "info/exclude"],
+            capture_output=True, text=True, check=False,
+        )
+        if gp.returncode != 0 or not gp.stdout.strip():
+            return
+        exc = gp.stdout.strip()
+        if not os.path.isabs(exc):
+            exc = os.path.join(store, exc)
+        existing = ""
+        if os.path.isfile(exc):
+            with open(exc, "r", encoding="utf-8") as f:
+                existing = f.read()
+        if ".okfmem/" in [ln.strip() for ln in existing.splitlines()]:
+            return
+        os.makedirs(os.path.dirname(exc), exist_ok=True)
+        sep = "" if (not existing or existing.endswith("\n")) else "\n"
+        with open(exc, "a", encoding="utf-8") as f:
+            f.write(f"{sep}.okfmem/\n")
+    except OSError:
+        pass
+
+
+def _write_local_registry(store, local_data, dry_run):
+    """Persist machine-local map and stores to <store>/.okfmem/registry.local.json."""
+    local_path = _local_registry_path(store)
+    existing = _load_local_registry(store)
+    has_content = bool(local_data.get("map") or local_data.get("stores"))
+    if not has_content and not os.path.exists(local_path):
+        return False
+    changed = (not os.path.exists(local_path)) or (existing != local_data)
+    if changed and not dry_run:
+        _ensure_local_dir_ignored(store)
+        os.makedirs(os.path.dirname(local_path), exist_ok=True)
+        with open(local_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(local_data, indent=2) + "\n")
+    return changed
+
+
 def write_registry(store, reg, dry_run, home=None):
-    """Merge registry onto registry.json without losing unseen entries."""
+    """Write local map/stores to registry.local.json; touch registry.json only on shared changes."""
     path = os.path.join(store, "registry.json")
+    shared_existing = _load_shared_registry(path)
+    local_existing = _load_local_registry(store)
     existing = _load_registry(path)
     merged = _merge_registry(existing, reg, home=home)
+    if isinstance(reg.get("stores"), list) or isinstance(existing.get("stores"), list):
+        merged["stores"] = _merge_stores(existing.get("stores"), reg.get("stores"))
     unseen = _unseen_registry_removals(existing, merged, home=home)
     if unseen:
         print(
@@ -1398,22 +1499,37 @@ def write_registry(store, reg, dry_run, home=None):
             f"existing entries: {', '.join(unseen)}"
         )
         return path, False, existing
-    same = (
-        existing.get("map", {}) == merged["map"]
-        and existing.get("overrides", {}) == merged["overrides"]
+
+    local_map = dict(local_existing.get("map")) if isinstance(local_existing.get("map"), dict) else {}
+    if isinstance(reg.get("map"), dict):
+        local_map.update(reg["map"])
+    local_new = {"map": dict(sorted(local_map.items()))}
+    if isinstance(reg.get("stores"), list) or isinstance(local_existing.get("stores"), list):
+        local_new["stores"] = _merge_stores(local_existing.get("stores"), reg.get("stores"))
+    local_changed = _write_local_registry(store, local_new, dry_run)
+
+    shared_new = dict(shared_existing)
+    shared_new["version"] = merged.get("version", 1)
+    shared_new["default_rule"] = merged.get("default_rule", "basename(git-root)")
+    shared_new["overrides"] = merged.get("overrides", {})
+    for k, v in merged.items():
+        if k not in ("version", "default_rule", "layout", "map", "overrides", "stores"):
+            shared_new[k] = v
+    shared_same = (
+        shared_existing.get("overrides", {}) == shared_new["overrides"]
         and all(
-            existing.get(k) == merged.get(k)
-            for k in merged
-            if k not in ("version", "default_rule", "map", "overrides")
+            shared_existing.get(k) == shared_new.get(k)
+            for k in shared_new
+            if k not in ("version", "default_rule", "map", "overrides", "stores")
         )
     )
-    # A missing file must be created even when the mapping is empty (bootstrap);
-    # otherwise only a genuine mapping change triggers a (normalized) write.
-    changed = (not os.path.exists(path)) or (not same)
-    if changed and not dry_run:
+    # A missing registry.json must be created even when empty (bootstrap);
+    # otherwise only a shared-key change touches the tracked file.
+    shared_changed = (not os.path.exists(path)) or (not shared_same)
+    if shared_changed and not dry_run:
         with open(path, "w", encoding="utf-8") as f:
-            f.write(json.dumps(merged, indent=2) + "\n")
-    return path, changed, merged
+            f.write(json.dumps(shared_new, indent=2) + "\n")
+    return path, (shared_changed or local_changed), merged
 
 
 # ---------------------------------------------------------------------------
@@ -3636,13 +3752,17 @@ def cmd_run(
     # Non-native harnesses own mappings without a Claude memory link.
     if harnesses.get("codex") or harnesses.get("antigravity") or harnesses.get("copilot") or cursor_installed():
         existing = _load_registry(os.path.join(store, "registry.json"))
-        for key in ("map", "overrides"):
-            # A local root that is gone is drift, as in `build_registry` (#81).
-            kept = {
-                r: p for r, p in existing.get(key, {}).items()
-                if _is_foreign_root(r) or os.path.isdir(r)
-            }
-            reg[key] = {**kept, **reg[key]}
+        # Keep only local on-disk roots in reg["map"]; foreign roots stay in registry.json.
+        kept_map = {
+            r: p for r, p in existing.get("map", {}).items()
+            if not _is_foreign_root(r) and os.path.isdir(r)
+        }
+        reg["map"] = {**kept_map, **reg["map"]}
+        kept_overrides = {
+            r: p for r, p in existing.get("overrides", {}).items()
+            if _is_foreign_root(r) or os.path.isdir(r)
+        }
+        reg["overrides"] = {**kept_overrides, **reg["overrides"]}
     if resolved.get("root"):
         reg["map"][resolved["root"]] = resolved["project"]
     reg_path, reg_changed, merged = write_registry(store, reg, dry_run)
@@ -4228,9 +4348,8 @@ def cmd_status(store, show_all=False, project_filter=None):
                 )
         print(f"  {name:12} {path or 'not found'}   {wired}")
 
-    if os.path.exists(reg_path):
-        with open(reg_path) as f:
-            reg = json.load(f)
+    if os.path.exists(reg_path) or os.path.exists(_local_registry_path(store)):
+        reg = _load_registry(reg_path)
         print(
             f"\n  registry: {len(reg.get('map', {}))} roots, "
             f"{len(reg.get('overrides', {}))} overrides  ({reg_path})"

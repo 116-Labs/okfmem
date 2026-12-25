@@ -949,7 +949,13 @@ def sync_store(store, message, do_push=True, do_pull=True, token=None, author=No
         if scope is not None and len(scope) == 1:
             has_changes = False
         else:
-            add_args = scope or ["--", ".", ":!.okfmem/displaced"]
+            add_args = scope if scope is not None else ["--", "."]
+            # The explicit exclusion can make git add reject an ignored directory.
+            if (
+                scope is None
+                and _git(store, "check-ignore", "-q", ".okfmem/displaced").returncode != 0
+            ):
+                add_args.append(":!.okfmem/displaced")
             added = _git(store, "add", "-A", *add_args)
             if added.returncode != 0:
                 # Commit nothing, but still fall through to push-when-ahead so

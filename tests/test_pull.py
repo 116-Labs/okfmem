@@ -574,3 +574,195 @@ def test_ahead_only_pull_keeps_recreated_untracked_file(tmp_path):
     with open(recreated, encoding="utf-8") as f:
         assert f.read() == "new local content"
     assert not os.path.exists(os.path.join(store, ".okfmem", "displaced"))
+
+
+def _seed_pull_store(tmp_path):
+    import json
+    from pathlib import Path
+
+    origin = str(tmp_path / "origin.git")
+    subprocess.run(["git", "init", "--bare", "-q", origin], check=True)
+    store = str(tmp_path / "store")
+    subprocess.run(["git", "clone", "-q", origin, store], check=True)
+    for args in (
+        ("config", "user.email", "t@e.st"),
+        ("config", "user.name", "tester"),
+        ("config", "commit.gpgsign", "false"),
+    ):
+        subprocess.run(["git", "-C", store, *args], check=True)
+    (Path(store) / ".gitignore").write_text(".okfmem/\n.okfmem-sync.lock\n", encoding="utf-8")
+    (Path(store) / "registry.json").write_text(
+        json.dumps({"version": 1, "default_rule": "basename(git-root)",
+                    "map": {"/initial/path": "initial"}, "overrides": {}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", store, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", store, "commit", "-qm", "seed"], check=True)
+    subprocess.run(["git", "-C", store, "push", "-q", "-u", "origin", "HEAD"], check=True)
+    return origin, store
+
+
+def test_pull_migrates_dirty_stores_and_map_from_registry_json(tmp_path):
+    import json
+    from pathlib import Path
+    import memory_init as mi
+
+    _, store = _seed_pull_store(tmp_path)
+    team = tmp_path / "team"
+    team.mkdir()
+    reg_path = Path(store) / "registry.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg["stores"] = [{"name": "team", "path": str(team)}]
+    reg["map"]["/tool/repo"] = "repo"
+    reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+
+    res = mp.pull_store(store)
+    assert res["up_to_date"] is True
+
+    # registry.json is restored clean; entries moved to registry.local.json
+    st = subprocess.run(["git", "-C", store, "status", "--porcelain"],
+                        capture_output=True, text=True, check=True)
+    assert st.stdout.strip() == ""
+    shared = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert "stores" not in shared
+    assert "/tool/repo" not in shared["map"]
+
+    local = json.loads((Path(store) / ".okfmem" / "registry.local.json").read_text(encoding="utf-8"))
+    assert local["stores"] == [{"name": "team", "path": str(team)}]
+    assert local["map"]["/tool/repo"] == "repo"
+    assert [a["name"] for a in mi.attached_stores(store)] == ["team"]
+
+
+def test_pull_resets_registry_only_unpushed_commits_and_keeps_roots(tmp_path):
+    import json
+    from pathlib import Path
+    import memory_init as mi
+
+    origin, store = _seed_pull_store(tmp_path)
+    repo1 = tmp_path / "r1"
+    repo2 = tmp_path / "r2"
+    team = tmp_path / "team"
+    for d in (repo1, repo2, team):
+        d.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo1)], check=True)
+    subprocess.run(["git", "init", "-q", str(repo2)], check=True)
+
+    reg_path = Path(store) / "registry.json"
+    for idx, repo in ((1, repo1), (2, repo2)):
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg["map"][str(repo)] = f"custom-r{idx}"
+        if idx == 2:
+            reg["stores"] = [{"name": "team", "path": str(team)}]
+        reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(["git", "-C", store, "commit", "-am", f"reg {idx}"], check=True)
+
+    remote = str(tmp_path / "remote")
+    subprocess.run(["git", "clone", "-q", origin, remote], check=True)
+    for args in (
+        ("config", "user.email", "t@e.st"),
+        ("config", "user.name", "tester"),
+        ("config", "commit.gpgsign", "false"),
+    ):
+        subprocess.run(["git", "-C", remote, *args], check=True)
+    (Path(remote) / "pages").mkdir(exist_ok=True)
+    (Path(remote) / "pages" / "p.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", remote, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", remote, "commit", "-qm", "remote page"], check=True)
+    subprocess.run(["git", "-C", remote, "push", "-q", "origin", "HEAD"], check=True)
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+
+    ahead = subprocess.run(["git", "-C", store, "rev-list", "--count", "@{u}..HEAD"],
+                           capture_output=True, text=True, check=True)
+    assert ahead.stdout.strip() == "0"
+    assert mi.resolve_project(store, cwd=str(repo1))["project"] == "custom-r1"
+    assert mi.resolve_project(store, cwd=str(repo2))["project"] == "custom-r2"
+    assert [a["name"] for a in mi.attached_stores(store)] == ["team"]
+
+
+def test_pull_does_not_reset_when_other_unpushed_commit_exists(tmp_path):
+    import json
+    from pathlib import Path
+
+    _, store = _seed_pull_store(tmp_path)
+    reg_path = Path(store) / "registry.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg["map"]["/local/r1"] = "r1"
+    reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+    subprocess.run(["git", "-C", store, "commit", "-am", "reg 1"], check=True)
+
+    (Path(store) / "note.md").write_text("keep me\n", encoding="utf-8")
+    subprocess.run(["git", "-C", store, "add", "note.md"], check=True)
+    subprocess.run(["git", "-C", store, "commit", "-qm", "add note"], check=True)
+
+    res = mp.pull_store(store)
+    assert res["conflict"] is False
+    ahead = subprocess.run(["git", "-C", store, "rev-list", "--count", "@{u}..HEAD"],
+                           capture_output=True, text=True, check=True)
+    assert ahead.stdout.strip() == "2"
+    assert (Path(store) / "note.md").exists()
+
+
+def test_pull_does_not_reset_when_unpushed_commit_changes_overrides(tmp_path):
+    import json
+    from pathlib import Path
+
+    _, store = _seed_pull_store(tmp_path)
+    reg_path = Path(store) / "registry.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg["overrides"]["/local/r1"] = "custom-name"
+    reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+    subprocess.run(["git", "-C", store, "commit", "-am", "override"], check=True)
+
+    mp.pull_store(store)
+    ahead = subprocess.run(["git", "-C", store, "rev-list", "--count", "@{u}..HEAD"],
+                           capture_output=True, text=True, check=True)
+    assert ahead.stdout.strip() == "1"
+    shared = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert shared["overrides"]["/local/r1"] == "custom-name"
+
+
+def test_pull_commits_overrides_change_but_moves_map_to_local(tmp_path):
+    import json
+    from pathlib import Path
+
+    _, store = _seed_pull_store(tmp_path)
+    reg_path = Path(store) / "registry.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg["overrides"]["/local/r1"] = "custom-name"
+    reg["map"]["/local/r1"] = "custom-name"
+    reg_path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+
+    mp.pull_store(store)
+    shared = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert shared["overrides"]["/local/r1"] == "custom-name"
+    assert "/local/r1" not in shared["map"]
+    local = json.loads((Path(store) / ".okfmem" / "registry.local.json").read_text(encoding="utf-8"))
+    assert local["map"]["/local/r1"] == "custom-name"
+    st = subprocess.run(["git", "-C", store, "status", "--porcelain"],
+                        capture_output=True, text=True, check=True)
+    assert st.stdout.strip() == ""
+
+
+def test_overrides_change_is_committed_and_synced(tmp_path):
+    import json
+    from pathlib import Path
+    import memory_init as mi
+    import memory_sync as ms
+
+    origin, store = _seed_pull_store(tmp_path)
+    mi.write_registry(
+        store,
+        {"map": {"/local/only": "only"}, "overrides": {"/local/only": "renamed"}},
+        dry_run=False,
+    )
+    res = ms.sync_store(store, message="update overrides")
+    assert res["pushed"] is True
+
+    other = str(tmp_path / "other")
+    subprocess.run(["git", "clone", "-q", origin, other], check=True)
+    remote_reg = json.loads((Path(other) / "registry.json").read_text(encoding="utf-8"))
+    assert remote_reg["overrides"]["/local/only"] == "renamed"
+    assert "/local/only" not in remote_reg["map"]
+    assert not (Path(other) / ".okfmem" / "registry.local.json").exists()

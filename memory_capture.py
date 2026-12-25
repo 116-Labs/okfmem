@@ -243,8 +243,20 @@ def _size(path):
         return None
 
 
+def _registry_mtime(store):
+    """Latest mtime across registry.json and .okfmem/registry.local.json, or None."""
+    mtimes = [
+        m for m in (
+            _mtime(os.path.join(store, "registry.json")),
+            _mtime(os.path.join(store, ".okfmem", "registry.local.json")),
+        )
+        if m is not None
+    ]
+    return max(mtimes) if mtimes else None
+
+
 def _recorded_unchanged(entry, path, registry_mtime):
-    """True while neither the transcript grew nor registry.json changed since `entry`."""
+    """True while neither the transcript grew nor the registry changed since `entry`."""
     if not entry or not isinstance(entry.get("size"), int):
         return False
     size = _size(path)
@@ -708,7 +720,7 @@ def trigger_catch_up(args, store, current_session=None, drain_existing=False):
         root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
         queued = unresolvable = 0
         recorded = _unresolvable_entries(store)
-        registry_mtime = _mtime(os.path.join(store, "registry.json"))
+        registry_mtime = _registry_mtime(store)
         for key, path, found in mt.uncaptured(store, "claude-code", [root], CATCHUP_IDLE_S):
             if (key in busy or found.get("session") == current_session
                     or _live_session(store, found.get("session"))):
@@ -2040,7 +2052,7 @@ def hook_status_lines(store):
                    and job.get("status") not in PENDING for job in jobs)
     root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
     entries = _unresolvable_entries(store)
-    registry_mtime = _mtime(os.path.join(store, "registry.json"))
+    registry_mtime = _registry_mtime(store)
     pending = set()
     try:
         for key, path, _ in mt.uncaptured(store, "claude-code", [root], CATCHUP_IDLE_S):

@@ -210,6 +210,32 @@ def read_registry(store):
     return data
 
 
+def read_local_map(store):
+    """The machine-local `map` roots of `store` (.okfmem/registry.local.json)."""
+    local = mi._load_local_registry(store).get("map")
+    if not isinstance(local, dict):
+        return {}
+    return {r: p for r, p in local.items() if isinstance(r, str) and isinstance(p, str)}
+
+
+def _write_local_map(store, additions):
+    """Add roots to `store`'s local registry; roots already there keep their value."""
+    if not additions:
+        return
+    local = mi._load_local_registry(store)
+    current = read_local_map(store)
+    local["map"] = dict(sorted({**additions, **current}.items()))
+    mi._write_local_registry(store, local, False)
+
+
+def _new_local_roots(source_roots, target_store, target_reg):
+    """(roots to add to target's local registry, 'map: root' conflicts where target won)."""
+    known = {**target_reg.get("map", {}), **read_local_map(target_store)}
+    add = {r: p for r, p in source_roots.items() if r not in known}
+    conflicts = [f"map: {r}" for r, p in source_roots.items() if r in known and known[r] != p]
+    return add, conflicts
+
+
 _NESTED_OVERRIDES = ("org", "stack")
 
 
@@ -372,7 +398,14 @@ def merge_stores(target, source, *, dry_run=False, assume_yes=False,
     actions = plan_import(source, target, rels)
     reg_merged, reg_conflicts = merge_registry(target_reg, source_reg)
     reg_exists = os.path.exists(os.path.join(target, "registry.json"))
-    reg_note = _registry_note(target_reg, reg_merged, reg_conflicts, reg_exists) if source_reg else ""
+    shared_note = _registry_note(target_reg, reg_merged, reg_conflicts, reg_exists) if source_reg else ""
+    local_add, local_conflicts = _new_local_roots(read_local_map(source), target, target_reg)
+    reg_note = shared_note
+    if local_add:
+        local_note = f"registry.local.json: +{len(local_add)} map"
+        if local_conflicts:
+            local_note += f"; target kept on {', '.join(sorted(local_conflicts))}"
+        reg_note = f"{shared_note}; {local_note}" if shared_note else local_note
 
     print(f"okfmem store merge · {'dry-run' if dry_run else 'apply'}", file=out)
     print(f"  source: {source}\n  target: {target}", file=out)
@@ -412,8 +445,9 @@ def merge_stores(target, source, *, dry_run=False, assume_yes=False,
 
     try:
         apply_import(actions)
-        if reg_note:
+        if shared_note:
             _write_registry(target, reg_merged)
+        _write_local_map(target, local_add)
     except OSError as exc:
         return _err(f"could not write the target store: {exc}; "
                     f"review it with: git -C \"{target}\" status")
@@ -519,13 +553,23 @@ def split_store(source, projects, dest, *, delete_source=False, dry_run=False,
         return _err(str(exc))
 
     rels = store_files(source)
-    selected, shared, missing = select_projects(source, source_reg, projects, rels)
+    source_local = read_local_map(source)
+    lookup_reg = {**source_reg, "map": {**source_reg.get("map", {}), **source_local}}
+    selected, shared, missing = select_projects(source, lookup_reg, projects, rels)
     if missing:
         return _err(f"no pages, state or registry entry for project(s): {', '.join(missing)}")
     actions = plan_import(source, dest, selected)
-    part = partition_registry(source_reg, projects)
+    part = partition_registry(lookup_reg, projects)
+    local_roots = {root: project for root, project in part["map"].items() if root in source_local}
+    for root in local_roots:
+        del part["map"][root]
     reg_merged, reg_conflicts = merge_registry(dest_reg, part)
-    reg_note = _registry_note(dest_reg, reg_merged, reg_conflicts, not fresh and bool(dest_reg))
+    shared_note = _registry_note(dest_reg, reg_merged, reg_conflicts, not fresh and bool(dest_reg))
+    local_add, _ = _new_local_roots(local_roots, dest, dest_reg if not fresh else {})
+    reg_note = shared_note
+    if local_add:
+        local_note = f"registry.local.json: +{len(local_add)} map"
+        reg_note = f"{shared_note}; {local_note}" if shared_note else local_note
     deletions = [r for r in selected if r not in shared]
 
     print(f"okfmem store split · {'dry-run' if dry_run else 'apply'}", file=out)
@@ -571,8 +615,9 @@ def split_store(source, projects, dest, *, delete_source=False, dry_run=False,
         if fresh:
             _scaffold(dest)
         apply_import(actions)
-        if fresh or reg_note:
+        if fresh or shared_note:
             _write_registry(dest, reg_merged)
+        _write_local_map(dest, local_add)
     except OSError as exc:
         return _err(f"could not write the destination store: {exc}")
     problem = _commit(dest, f"okfmem store split: import {', '.join(projects)} "

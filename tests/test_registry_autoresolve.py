@@ -149,8 +149,8 @@ def test_pull_uncommitted_registry_root_pulls_cleanly(tmp_path):
     assert res["conflict"] is False
     assert res["pulled"] is True
 
-    # Resulting registry has both roots, sorted
-    final_reg = json.loads(_read(store, "registry.json"))
+    # Resulting registry (shared + local overlay) has both roots, sorted
+    final_reg = mi._load_registry(os.path.join(store, "registry.json"))
     assert "/initial/path" in final_reg["map"]
     assert "/remote/rootB" in final_reg["map"]
     assert "/local/rootC" in final_reg["map"]
@@ -192,7 +192,7 @@ def test_conflict_registry_plus_other_file_aborts(tmp_path):
 
     # ...and the tree is restored: local edits back, nothing unmerged or stashed.
     assert _read(store, "projects/demo/topic.md") == "local conflicting topic\n"
-    assert "/local/rootC" in json.loads(_read(store, "registry.json"))["map"]
+    assert "/local/rootC" in mi._load_registry(os.path.join(store, "registry.json"))["map"]
     assert not ms._has_unmerged_paths(store)
     assert _git(store, "stash", "list").stdout.strip() == ""
 
@@ -214,7 +214,7 @@ def test_pull_commits_only_registry_and_leaves_other_staged_paths(tmp_path):
     _git(remote, "push", "-q", "origin", "HEAD")
 
     reg_local = json.loads(_read(store, "registry.json"))
-    reg_local["map"]["/local/rootC"] = "rootC"
+    reg_local["overrides"]["/local/rootC"] = "rootC"
     _write(store, "registry.json", json.dumps(reg_local, indent=2) + "\n")
     _write(store, "projects/demo/staged.md", "staged by hand\n")
     _git(store, "add", "--", "projects/demo/staged.md")
@@ -231,7 +231,7 @@ def test_pull_commits_only_registry_and_leaves_other_staged_paths(tmp_path):
 def test_pull_reports_failed_registry_commit(tmp_path):
     origin, store = _seed_store(tmp_path)
     reg_local = json.loads(_read(store, "registry.json"))
-    reg_local["map"]["/local/rootC"] = "rootC"
+    reg_local["overrides"]["/local/rootC"] = "rootC"
     _write(store, "registry.json", json.dumps(reg_local, indent=2) + "\n")
     # A stale index lock makes the pre-pull add/commit fail.
     _write(store, ".git/index.lock", "")
@@ -240,7 +240,7 @@ def test_pull_reports_failed_registry_commit(tmp_path):
     os.remove(os.path.join(store, ".git", "index.lock"))
     assert "could not commit the pending registry.json" in res["reason"]
     assert _git(store, "diff", "--cached", "--name-only").stdout.strip() == ""
-    assert "/local/rootC" in json.loads(_read(store, "registry.json"))["map"]
+    assert "/local/rootC" in json.loads(_read(store, "registry.json"))["overrides"]
 
 
 def test_pull_leaves_registry_alone_during_manual_rebase(tmp_path):
@@ -392,8 +392,8 @@ def test_worker_init_yes_then_remote_registry_change_pull_succeeds(tmp_path):
     assert res["conflict"] is False
     assert res["pulled"] is True
 
-    # Both roots are present in the worker's registry.json
-    final_reg = json.loads(_read(store, "registry.json"))
+    # Both roots are present in the loaded registry (shared + local)
+    final_reg = mi._load_registry(os.path.join(store, "registry.json"))
     assert str(tmp_path / "checkouts" / "worker-repo") in final_reg["map"]
     assert "/mac/Users/you/other-repo" in final_reg["map"]
     assert not mp._rebase_in_progress(store)
@@ -614,8 +614,134 @@ def test_write_registry_preserves_layout_key_on_disk(tmp_path):
     assert on_disk["layout"] == "labels"
     assert on_disk["custom_key"] == "custom_val"
     assert on_disk["map"]["/Users/you/mac-repo"] == "mac-repo"
-    assert on_disk["map"]["/home/tester/linux-repo"] == "linux-repo"
+    local_on_disk = json.loads(_read(store, ".okfmem/registry.local.json"))
+    assert local_on_disk["map"]["/home/tester/linux-repo"] == "linux-repo"
 
     # Second write with same derived data is a no-op
     _, changed_again, _ = mi.write_registry(store, derived, dry_run=False, home="/home/tester")
     assert changed_again is False
+
+
+def test_init_new_repo_leaves_store_git_status_clean(tmp_path, monkeypatch):
+    _, store = _seed_store(tmp_path)
+    mi.ensure_store_gitignore(os.path.join(store, ".gitignore"), dry_run=False)
+    _write(store, "layout.yml", "layout: labels\n")
+    _commit_all(store, "managed gitignore and layout")
+
+    repo = tmp_path / "new-repo"
+    repo.mkdir()
+    _git(str(repo), "init", "-q")
+
+    monkeypatch.chdir(repo)
+    fakehome = str(tmp_path / "fakehome")
+    monkeypatch.setenv("HOME", fakehome)
+    monkeypatch.setenv("USERPROFILE", fakehome)
+    import sys
+    monkeypatch.setattr(sys, "argv", ["okfmem-init", "--store", store, "--no-hook", "--yes"])
+    rc = mi.main()
+    assert rc is None or rc == 0
+
+    status = _git(store, "status", "--porcelain")
+    assert status.stdout.strip() == ""
+    resolved = mi.resolve_project(store, cwd=str(repo))
+    assert resolved["project"] == "new-repo"
+    local_path = os.path.join(store, ".okfmem", "registry.local.json")
+    assert os.path.exists(local_path)
+    assert os.path.normpath(str(repo)) in json.loads(_read(store, ".okfmem/registry.local.json"))["map"]
+    assert os.path.normpath(str(repo)) not in json.loads(_read(store, "registry.json"))["map"]
+
+
+def test_load_registry_overlays_local_map_and_stores(tmp_path):
+    store = str(tmp_path / "store")
+    shared_team = str(tmp_path / "shared-team")
+    shared_other = str(tmp_path / "shared-other")
+    local_team = str(tmp_path / "local-team")
+    _write(store, "registry.json", json.dumps({
+        "version": 1,
+        "map": {"/a": "a_shared", "/b": "b_shared"},
+        "overrides": {"/a": "a_over"},
+        "stores": [
+            {"name": "team", "path": shared_team},
+            {"name": "other", "path": shared_other},
+        ],
+    }))
+    _write(store, ".okfmem/registry.local.json", json.dumps({
+        "map": {"/b": "b_local", "/c": "c_local"},
+        "stores": [{"name": "Team", "path": local_team}],
+    }))
+
+    reg = mi._load_registry(os.path.join(store, "registry.json"))
+    assert reg["map"] == {"/a": "a_shared", "/b": "b_local", "/c": "c_local"}
+    assert reg["overrides"] == {"/a": "a_over"}
+    attached = mi.attached_stores(store)
+    assert [(a["name"], a["path"]) for a in attached] == [
+        ("Team", os.path.abspath(local_team)),
+        ("other", os.path.abspath(shared_other)),
+    ]
+
+
+def test_missing_or_broken_local_registry_treated_as_empty(tmp_path):
+    store = str(tmp_path / "store")
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    _git(str(repo), "init", "-q")
+    _write(store, "registry.json", json.dumps({
+        "version": 1,
+        "map": {str(repo): "mapped-name"},
+        "overrides": {},
+        "stores": [{"name": "team", "path": str(tmp_path / "team")}],
+    }))
+    # Missing local file: registry.json-only store resolves and attaches as before
+    assert not os.path.exists(os.path.join(store, ".okfmem", "registry.local.json"))
+    assert mi.resolve_project(store, cwd=str(repo))["project"] == "mapped-name"
+    assert [a["name"] for a in mi.attached_stores(store)] == ["team"]
+
+    # Broken local files: treated as empty, never fail commands
+    for bad in ("{not json", "[]", json.dumps({"map": "bad", "stores": "bad"})):
+        _write(store, ".okfmem/registry.local.json", bad)
+        reg = mi._load_registry(os.path.join(store, "registry.json"))
+        assert reg["map"] == {str(repo): "mapped-name"}
+        assert mi.resolve_project(store, cwd=str(repo))["project"] == "mapped-name"
+        assert [a["name"] for a in mi.attached_stores(store)] == ["team"]
+
+
+def test_write_registry_writes_overrides_to_registry_json_only_when_changed(tmp_path):
+    store = str(tmp_path)
+    _write(store, "registry.json", json.dumps({
+        "version": 1,
+        "default_rule": "basename(git-root)",
+        "map": {},
+        "overrides": {},
+    }, indent=2) + "\n")
+
+    # Map-only change does not touch registry.json
+    mi.write_registry(store, {"map": {"/local/r": "r"}, "overrides": {}}, dry_run=False)
+    shared = json.loads(_read(store, "registry.json"))
+    assert shared["map"] == {}
+    local = json.loads(_read(store, ".okfmem/registry.local.json"))
+    assert local["map"] == {"/local/r": "r"}
+
+    # Overrides change writes to registry.json without adding local map
+    mi.write_registry(
+        store,
+        {"map": {"/local/r": "r"}, "overrides": {"/local/r": "custom"}},
+        dry_run=False,
+    )
+    shared = json.loads(_read(store, "registry.json"))
+    assert shared["overrides"] == {"/local/r": "custom"}
+    assert shared["map"] == {}
+
+
+def test_cmd_status_counts_merged_local_registry_roots(tmp_path, capsys, monkeypatch):
+    store = str(tmp_path / "store")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    _write(store, "registry.json", json.dumps({
+        "version": 1, "default_rule": "basename(git-root)", "map": {}, "overrides": {},
+    }))
+    mi.write_registry(store, {"map": {"/local/r": "r"}, "overrides": {}}, dry_run=False)
+    mi.cmd_status(store)
+    out = capsys.readouterr().out
+    assert "registry: 1 roots, 0 overrides" in out
