@@ -334,9 +334,7 @@ def pull_attached(store, timeout=DEFAULT_TIMEOUT):
 def refresh_pulled_views(store, res, attached):
     """Recompile views/* of every store a pull changed or whose views are out
     of date (#249, #323). A home view also lists attached stores' pages, so an
-    attached pull or an out-of-date home record refreshes it too. Writes only
-    under the git-ignored views/ and .okfmem/views.json (never seeds state/);
-    never commits, pushes or archives."""
+    attached pull or an out-of-date home record refreshes it too."""
     store = os.path.abspath(os.path.expanduser(store))
     changed = [a["path"] for a, r in attached if r.get("pulled")]
     try:

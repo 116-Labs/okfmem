@@ -14,11 +14,8 @@ Usage:
   okfmem graduate <slug> [--to PATH] [--dry-run] # promote a page into CLAUDE.md/
                                                  # AGENTS.md + archive the source — #10
   okfmem reindex [--report|--verify|--budget-check|--rebuild] [DIR]
-                                                 # read-only: where the auto-loaded
-                                                 # bytes sit, link integrity across
-                                                 # every MEMORY*.md, and pointer
-                                                 # lines over the char budget — #54;
-                                                 # --rebuild: recompile views/*
+                                                 # report, verify and budget checks are read-only
+                                                 # --rebuild: write ignored views/ and .okfmem/views.json
   okfmem find <term>... [--repo NAME] [--archive] [--json]
                                                  # read-only: rank pages by name,
                                                  # description, labels, then body

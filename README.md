@@ -310,7 +310,7 @@ okfmem graduate my-slug             # [y/N] confirm, then apply
 It distills the source page's body into the target `CLAUDE.md` (default: the project-root file; `--to <dir>/CLAUDE.md` targets a lane-scoped file, seeded on first write), mirrors the same insertion into a sibling `AGENTS.md` **only when it's a real file** — a symlinked `AGENTS.md` (e.g. `AGENTS.md -> CLAUDE.md`) already resolves through, so it's left alone — and then **archives, never deletes**, the source page: moved to `projects/<proj>/archive/`, its `MEMORY.md` line dropped, and its frontmatter stamped with `graduated_to:` (target file + heading anchor + date/PR) so provenance survives and a later curate pass never re-flags or hard-deletes it. Writing outside the store is a rung-2 op, so it sits behind a `[y/N]` confirmation — skippable non-interactively, printing the exact manual command to run later.
 
 ### 8. Reindex measurement (`okfmem reindex`)
-Once an index grows past one file, a few questions decide every restructuring — and none is answerable by looking at file sizes. Every mode is strictly read-only; none writes to the store.
+Once an index grows past one file, a few questions decide every restructuring — and none is answerable by looking at file sizes. The report, verification, and budget checks are read-only. `--rebuild` writes the git-ignored `views/` and `.okfmem/views.json` and exits nonzero if the refresh fails.
 
 ```bash
 okfmem reindex --report          # where the auto-loaded bytes actually sit

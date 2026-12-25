@@ -892,7 +892,7 @@ def test_reindex_rebuild_lists_added_page_and_changes_no_tracked_file(tmp_path, 
     subprocess.run(["git", "-C", str(store), "config", "user.email", "t@e.com"], check=True)
     subprocess.run(["git", "-C", str(store), "config", "user.name", "t"], check=True)
     (store / ".layout").write_text("layout: labels\n", encoding="utf-8")
-    (store / ".gitignore").write_text("views/\n.okfmem/\n", encoding="utf-8")
+    (store / ".gitignore").write_text("views/\n", encoding="utf-8")
     (store / "registry.json").write_text(
         json.dumps({"map": {}, "overrides": {}, "aliases": {}}), encoding="utf-8"
     )
@@ -911,6 +911,7 @@ def test_reindex_rebuild_lists_added_page_and_changes_no_tracked_file(tmp_path, 
 
     assert mr.main(["--rebuild", "--store", str(store)]) == 0
     assert "pages/added.md" in (store / "views" / "demo" / "MEMORY.md").read_text(encoding="utf-8")
+    assert (store / ".okfmem" / "views.json").is_file()
     status = subprocess.run(
         ["git", "-C", str(store), "status", "--porcelain"],
         capture_output=True, text=True, check=True,
@@ -918,9 +919,37 @@ def test_reindex_rebuild_lists_added_page_and_changes_no_tracked_file(tmp_path, 
     assert status.strip() == "?? pages/added.md"
 
 
-def test_consolidate_no_commit_prints_uncommitted_count_and_rebuild_hint(tmp_path, capsys):
+@pytest.mark.parametrize("as_json", [False, True])
+def test_reindex_rebuild_reports_failed_view(tmp_path, monkeypatch, capsys, as_json):
+    import memory_init as mi
+
+    (tmp_path / "views" / "demo").mkdir(parents=True)
+
+    def fail_compile(*args, **kwargs):
+        raise OSError("cannot compile view")
+
+    monkeypatch.setattr(mi, "compile_view", fail_compile)
+    args = ["--rebuild", "--store", str(tmp_path)]
+    if as_json:
+        args.append("--json")
+    assert mr.main(args) == 1
+    out = capsys.readouterr()
+    if as_json:
+        result = json.loads(out.out)
+        assert result["ok"] is False
+        assert result["failed"] == {"demo": "cannot compile view"}
+    else:
+        assert not out.out
+        assert "could not rebuild demo: cannot compile view" in out.err
+    assert not (tmp_path / ".okfmem" / "views.json").exists()
+
+
+def test_consolidate_no_commit_prints_uncommitted_count_and_rebuild_hint(
+    tmp_path, capsys, monkeypatch,
+):
     import subprocess
     import memory_consolidate as mc
+    monkeypatch.setenv("OKFMEM_NO_STATUS", "1")
     store = tmp_path / "store"
     store.mkdir()
     subprocess.run(["git", "-C", str(store), "init", "-q"], check=True)
@@ -928,22 +957,24 @@ def test_consolidate_no_commit_prints_uncommitted_count_and_rebuild_hint(tmp_pat
     subprocess.run(["git", "-C", str(store), "config", "user.name", "t"], check=True)
     (store / ".layout").write_text("layout: labels\n", encoding="utf-8")
     (store / ".gitignore").write_text("views/\n.okfmem/\n", encoding="utf-8")
+    (store / "decay_state.json").write_text('{"epoch": "2026-01-01"}\n', encoding="utf-8")
     (store / "registry.json").write_text(
         json.dumps({"map": {}, "overrides": {}, "aliases": {}}), encoding="utf-8"
     )
     pages = store / "pages"
     pages.mkdir()
-    (pages / "stale.md").write_text(
-        "---\nname: stale\ndescription: old page\ntype: project\n"
-        "created: 2026-01-01\nlast_accessed: 2026-01-01\naccess_count: 0\n"
-        "labels: [repo:demo]\n---\n\nold\n",
-        encoding="utf-8",
-    )
+    for name in ("stale-a", "stale-b"):
+        (pages / f"{name}.md").write_text(
+            f"---\nname: {name}\ndescription: old page\ntype: project\n"
+            "created: 2026-01-01\nlast_accessed: 2026-01-01\naccess_count: 0\n"
+            "labels: [repo:demo]\n---\n\nold\n",
+            encoding="utf-8",
+        )
     subprocess.run(["git", "-C", str(store), "add", "-A"], check=True)
     subprocess.run(["git", "-C", str(store), "commit", "-qm", "seed"], check=True)
 
     mc.main(["--store", str(store), "--today", "2026-12-24", "--no-commit"])
     out = capsys.readouterr().out
-    assert "uncommitted file" in out
+    assert "4 uncommitted file(s)" in out
     assert "okfmem reindex --rebuild" in out
 
