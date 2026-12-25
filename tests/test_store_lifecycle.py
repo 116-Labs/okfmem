@@ -458,3 +458,56 @@ def test_split_follows_registry_aliases(tmp_path):
     dest = tmp_path / "work-store"
     assert _split(source, ["alpha"], dest) == 0
     assert (dest / "pages" / "legacy.md").is_file()
+
+
+def _local_map(store):
+    return mst.read_local_map(str(store))
+
+
+def _write_local_roots(store, roots):
+    path = os.path.join(str(store), ".okfmem", "registry.local.json")
+    mi._ensure_local_dir_ignored(str(store))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"map": roots}, f)
+
+
+def test_split_carries_local_only_roots_into_the_destination_local_registry(tmp_path):
+    source = make_store(tmp_path / "src", {
+        "pages/alpha-one.md": _page("alpha-one", "alpha"),
+    }, registry={"map": {}, "overrides": {}})
+    _write_local_roots(source, {"/work/alpha-checkout": "alpha", "/work/beta-checkout": "beta"})
+    dest = tmp_path / "work-store"
+
+    assert _split(source, ["alpha"], dest) == 0
+
+    assert _local_map(dest) == {"/work/alpha-checkout": "alpha"}
+    assert json.loads(_read(dest, "registry.json"))["map"] == {}
+    assert _git(dest, "status", "--porcelain") == ""
+    assert ".okfmem" not in _git(dest, "ls-files")
+
+
+def test_split_finds_a_project_registered_only_in_the_local_registry(tmp_path):
+    source = make_store(tmp_path / "src", {
+        "pages/alpha-one.md": _page("alpha-one", "alpha"),
+    }, registry={"map": {}, "overrides": {}})
+    _write_local_roots(source, {"/work/gamma-checkout": "gamma"})
+    dest = tmp_path / "work-store"
+
+    assert _split(source, ["gamma"], dest) == 0
+    assert _local_map(dest) == {"/work/gamma-checkout": "gamma"}
+
+
+def test_merge_unions_source_local_roots_and_target_wins_conflicts(tmp_path, capsys):
+    source = make_store(tmp_path / "src", {"pages/a.md": _page("a", "alpha")},
+                        registry={"map": {}, "overrides": {}})
+    target = make_store(tmp_path / "dst", {"pages/b.md": _page("b", "beta")},
+                        registry={"map": {}, "overrides": {}})
+    _write_local_roots(source, {"/work/alpha-checkout": "alpha", "/work/shared": "from-source"})
+    _write_local_roots(target, {"/work/shared": "from-target"})
+
+    assert _merge(target, source) == 0
+
+    assert _local_map(target) == {"/work/alpha-checkout": "alpha", "/work/shared": "from-target"}
+    assert _git(target, "status", "--porcelain") == ""
+    assert "registry.local.json: +1 map" in capsys.readouterr().out
