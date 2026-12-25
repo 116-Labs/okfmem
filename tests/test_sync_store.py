@@ -311,3 +311,209 @@ def test_sync_mid_rebase_skips_blocker_check(tmp_path, monkeypatch):
     assert "rebase is already in progress" in res["reason"]
     assert os.path.exists(mine)
     assert not os.path.exists(os.path.join(store, ".okfmem", "displaced"))
+
+
+# --------------------------------------------------------------------------
+# push-race retry (#324)
+# --------------------------------------------------------------------------
+
+def test_push_race_retries_and_lands_both_commits(tmp_path, monkeypatch):
+    origin, store = _seed(tmp_path)
+    with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
+        f.write("local")
+
+    real_git = ms._git
+    push_calls = []
+
+    def spy_git(repo, *args, **kwargs):
+        if "push" in args:
+            push_calls.append(args)
+            if len(push_calls) == 1:
+                _advance_remote(tmp_path, origin, "racer", "remote", fname="other.txt")
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", spy_git)
+    monkeypatch.setattr(ms.time, "sleep", lambda _s: None)
+
+    res = ms.sync_store(store, "local save")
+    assert res["committed"] is True
+    assert res["pushed"] is True
+    assert res["push_error"] is None
+    assert res["conflict"] is False
+    assert len(push_calls) == 2
+
+    verify = _clone(origin, str(tmp_path / "verify"))
+    with open(os.path.join(verify, "b.txt"), encoding="utf-8") as f:
+        assert f.read() == "local"
+    with open(os.path.join(verify, "other.txt"), encoding="utf-8") as f:
+        assert f.read() == "remote"
+
+
+def test_push_race_stops_after_three_lost_races(tmp_path, monkeypatch):
+    origin, store = _seed(tmp_path)
+    with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
+        f.write("local")
+
+    real_git = ms._git
+    push_calls = []
+
+    def spy_git(repo, *args, **kwargs):
+        if "push" in args:
+            n = len(push_calls) + 1
+            push_calls.append(args)
+            _advance_remote(tmp_path, origin, f"racer-{n}", str(n), fname=f"r{n}.txt")
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", spy_git)
+    monkeypatch.setattr(ms.time, "sleep", lambda _s: None)
+
+    res = ms.sync_store(store, "local save")
+    assert res["committed"] is True
+    assert res["pushed"] is False
+    assert res["push_error"] is not None
+    assert res["conflict"] is False
+    assert len(push_calls) == 3
+    assert "local save" in _git(store, "log", "--oneline").stdout
+    assert os.path.exists(os.path.join(store, "b.txt"))
+
+
+def test_push_refused_without_upstream_move_tried_once(tmp_path, monkeypatch):
+    _origin, store = _seed(tmp_path)
+    with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
+        f.write("local")
+
+    real_git = ms._git
+    push_calls = []
+
+    def spy_git(repo, *args, **kwargs):
+        if "push" in args:
+            push_calls.append(args)
+            return subprocess.CompletedProcess(
+                ["git", *args], 1, stdout="", stderr="remote: hook rejected\n"
+            )
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", spy_git)
+    monkeypatch.setattr(ms.time, "sleep", lambda _s: None)
+
+    res = ms.sync_store(store, "local save")
+    assert res["committed"] is True
+    assert res["pushed"] is False
+    assert res["push_error"] is not None
+    assert len(push_calls) == 1
+
+
+def test_push_race_content_conflict_keeps_commit_and_aborts_rebase(tmp_path, monkeypatch):
+    origin, store = _seed(tmp_path)
+    with open(os.path.join(store, "a.txt"), "w", encoding="utf-8") as f:
+        f.write("LOCAL")
+
+    real_git = ms._git
+    push_calls = []
+
+    def spy_git(repo, *args, **kwargs):
+        if "push" in args:
+            push_calls.append(args)
+            if len(push_calls) == 1:
+                _advance_remote(tmp_path, origin, "conflict", "REMOTE", fname="a.txt")
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", spy_git)
+    monkeypatch.setattr(ms.time, "sleep", lambda _s: None)
+
+    res = ms.sync_store(store, "local conflict")
+    assert res["committed"] is True
+    assert res["pushed"] is False
+    assert res["conflict"] is True
+    assert not ms._rebase_in_progress(store)
+    assert _git(store, "log", "-1", "--pretty=%s").stdout.strip() == "local conflict"
+    assert "conflict" in res["reason"].lower()
+
+
+def test_push_race_autoresolves_state_conflict_and_pushes(tmp_path, monkeypatch):
+    origin, store = _seed(tmp_path)
+    state_rel = os.path.join("projects", "demo", "STATE.md")
+    _commit(
+        store,
+        state_rel,
+        "---\nname: demo-state\ntype: state\nmodified: 2026-12-24T10:00:00Z\n---\nseed\n",
+    )
+    _git(store, "push", "-q", "origin", "HEAD")
+
+    with open(os.path.join(store, state_rel), "w", encoding="utf-8") as f:
+        f.write("---\nname: demo-state\ntype: state\nmodified: 2026-12-24T12:00:00Z\n---\nlocal\n")
+
+    real_git = ms._git
+    push_calls = []
+
+    def spy_git(repo, *args, **kwargs):
+        if "push" in args:
+            push_calls.append(args)
+            if len(push_calls) == 1:
+                _advance_remote(
+                    tmp_path,
+                    origin,
+                    "state-racer",
+                    "---\nname: demo-state\ntype: state\nmodified: 2026-12-24T11:00:00Z\n---\nremote\n",
+                    fname=state_rel,
+                )
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", spy_git)
+    monkeypatch.setattr(ms.time, "sleep", lambda _s: None)
+
+    res = ms.sync_store(store, "state save")
+    assert res["committed"] is True
+    assert res["pushed"] is True
+    assert res["conflict"] is False
+    assert res["push_error"] is None
+    with open(os.path.join(store, state_rel), encoding="utf-8") as f:
+        assert "local\n" in f.read()
+
+
+def test_no_push_cli_makes_no_network_call(tmp_path, monkeypatch):
+    _origin, store = _seed(tmp_path)
+    with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
+        f.write("offline")
+
+    real_git = ms._git
+    git_calls = []
+
+    def spy_git(repo, *args, **kwargs):
+        git_calls.append(args)
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", spy_git)
+    monkeypatch.setattr(ms.sys, "argv", ["okfmem sync", "--store", store, "-m", "offline", "--no-push"])
+
+    with pytest.raises(SystemExit) as exc:
+        ms.main()
+    assert exc.value.code == 0
+    assert not any("fetch" in args or "push" in args for args in git_calls)
+
+
+def test_push_never_uses_force_flags(tmp_path, monkeypatch):
+    origin, store = _seed(tmp_path)
+    with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
+        f.write("local")
+
+    real_git = ms._git
+    push_calls = []
+
+    def spy_git(repo, *args, **kwargs):
+        if "push" in args:
+            push_calls.append(args)
+            if len(push_calls) == 1:
+                _advance_remote(tmp_path, origin, "racer", "remote", fname="other.txt")
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", spy_git)
+    monkeypatch.setattr(ms.time, "sleep", lambda _s: None)
+
+    res = ms.sync_store(store, "local save")
+    assert res["pushed"] is True
+    assert len(push_calls) == 2
+    for args in push_calls:
+        assert "--force" not in args
+        assert "--force-with-lease" not in args
+        assert "-f" not in args
