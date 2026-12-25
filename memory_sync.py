@@ -60,6 +60,7 @@ Store location: --store, else $OKFMEM_STORE, else ~/okfmem-store.
 import argparse
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -72,6 +73,7 @@ from memory_frontmatter import is_stub_state_text
 # A lock older than this is treated as abandoned (owning process died without
 # releasing it) and is broken rather than left to deadlock future syncs.
 LOCK_STALE_SECONDS = 600  # 10 minutes
+PUSH_RACE_ATTEMPTS = 3
 
 
 def _git(store, *args, env=None, timeout=120, encoding=None, binary=False):
@@ -814,6 +816,42 @@ def _release_lock(store, fd):
         pass
 
 
+def _integrate_upstream(store, before_commit=True):
+    """Integrate @{u} into HEAD if they differ, auto-resolving state/registry
+    conflicts. Returns `(ok, moved, conflict_reason)`."""
+    upstream = _git(store, "rev-parse", "@{u}")
+    if upstream.returncode != 0:
+        return True, [], ""
+    local = _git(store, "rev-parse", "HEAD")
+    if local.returncode != 0 or local.stdout.strip() == upstream.stdout.strip():
+        return True, [], ""
+
+    _, blocked, moved = clear_untracked_blockers(store)
+    suffix = " NOT committed, NOT pushed." if before_commit else " NOT pushed."
+    if blocked:
+        return False, moved, untracked_blocker_reason(blocked) + suffix
+
+    when = "before commit" if before_commit else "during push retry"
+    conflict_msg = (
+        f"pull --rebase conflict {when} — "
+        "resolve ~/okfmem-store by hand;"
+        + suffix
+    )
+    rb = _git(store, "rebase", "--autostash", "@{u}")
+    if rb.returncode != 0:
+        if not _finish_rebase_with_autoresolve(store, prefer_local=True):
+            _git(store, "rebase", "--abort")
+            return False, moved, conflict_msg
+    if _has_unmerged_paths(store):
+        if _auto_resolve_conflicts(store, prefer_local=True):
+            _git(store, "stash", "drop")
+        else:
+            _git(store, "reset", "--hard", "ORIG_HEAD")
+            _git(store, "stash", "pop")
+            return False, moved, conflict_msg
+    return True, moved, ""
+
+
 def sync_store(store, message, do_push=True, do_pull=True, token=None, author=None,
                paths=None, prepare=None):
     """Stage everything, and if anything changed commit (+optionally pull-rebase
@@ -883,66 +921,14 @@ def sync_store(store, message, do_push=True, do_pull=True, token=None, author=No
                                  " — NOT committed, NOT pushed.")
                 return res
             if fetch.returncode == 0:
-                upstream = _git(store, "rev-parse", "@{u}")
-                if upstream.returncode == 0:
-                    local = _git(store, "rev-parse", "HEAD")
-                    if (
-                        local.returncode == 0
-                        and local.stdout.strip() != upstream.stdout.strip()
-                    ):
-                        # A pre-existing rebase-in-progress was already caught
-                        # by the early return at the top of the try, so the
-                        # tree is clean here and this pull's own rebase is safe.
-                        _, blocked, moved = clear_untracked_blockers(store)
-                        if blocked:
-                            res["conflict"] = True
-                            res["reason"] = (
-                                untracked_blocker_reason(blocked)
-                                + " NOT committed, NOT pushed."
-                            )
-                            return res
-                        rb = _git(store, "rebase", "--autostash", "@{u}")
-                        if rb.returncode != 0:
-                            # Rebase failed mid-flight. #25, #80: a conflict
-                            # confined to STATE.md, registry.json or a
-                            # bookkeeping-only page is auto-resolved
-                            # (prefer_local=True); a content conflict on a
-                            # page or MEMORY.md takes the normal abort.
-                            if not _finish_rebase_with_autoresolve(
-                                store, prefer_local=True
-                            ):
-                                _git(store, "rebase", "--abort")
-                                res["conflict"] = True
-                                res["reason"] = (
-                                    "pull --rebase conflict before commit — "
-                                    "resolve ~/okfmem-store by hand; "
-                                    "NOT committed, NOT pushed."
-                                )
-                                return res
-                        if _has_unmerged_paths(store):
-                            # The rebase completed (branch moved), but
-                            # the trailing autostash-pop conflicted —
-                            # git doesn't reflect that in the rebase's
-                            # exit code. #25, #80: if the pop conflict is
-                            # STATE.md, registry.json or bookkeeping-only, resolve in
-                            # place and drop the retained autostash; otherwise
-                            # undo the rebase and restore the original
-                            # dirty tree exactly: ORIG_HEAD is the
-                            # pre-rebase commit, and the stash (never
-                            # dropped because the pop conflicted)
-                            # re-applies cleanly there.
-                            if _auto_resolve_conflicts(store, prefer_local=True):
-                                _git(store, "stash", "drop")
-                            else:
-                                _git(store, "reset", "--hard", "ORIG_HEAD")
-                                _git(store, "stash", "pop")
-                                res["conflict"] = True
-                                res["reason"] = (
-                                    "pull --rebase conflict before commit — "
-                                    "resolve ~/okfmem-store by hand; "
-                                    "NOT committed, NOT pushed."
-                                )
-                                return res
+                ok, moved_now, conflict_reason = _integrate_upstream(
+                    store, before_commit=True
+                )
+                moved.extend(moved_now)
+                if not ok:
+                    res["conflict"] = True
+                    res["reason"] = conflict_reason
+                    return res
                 # no upstream configured — nothing to integrate, fall through.
             # fetch failure (offline) is swallowed — fall through and commit
             # locally; the push attempt below will surface as push_error.
@@ -1011,15 +997,59 @@ def sync_store(store, message, do_push=True, do_pull=True, token=None, author=No
             if stage_error is None:
                 res["reason"] = "no new changes; pushing existing unpushed local commit(s)."
 
-        p = _git(store, *auth_args, "push", env=auth_env)
-        if p.returncode == 0:
-            res["pushed"] = True
-        elif token:
-            res["auth_failed"] = True
-            kept = f" (committed {res['sha']} locally)" if res["committed"] else ""
-            res["push_error"] = f"{store}: push failed: {error_line(p.stderr, token)}{kept}"
-        else:
-            res["push_error"] = p.stderr.strip() or "push failed."
+        for attempt in range(PUSH_RACE_ATTEMPTS):
+            before_u = _git(store, "rev-parse", "@{u}") if do_pull else None
+            p = _git(store, *auth_args, "push", env=auth_env)
+            if p.returncode == 0:
+                res["pushed"] = True
+                res["push_error"] = None
+                break
+            if token:
+                res["auth_failed"] = True
+                kept = f" (committed {res['sha']} locally)" if res["committed"] else ""
+                res["push_error"] = f"{store}: push failed: {error_line(p.stderr, token)}{kept}"
+            else:
+                res["push_error"] = p.stderr.strip() or "push failed."
+
+            if not do_pull or attempt + 1 >= PUSH_RACE_ATTEMPTS:
+                break
+            if before_u is None or before_u.returncode != 0:
+                break
+
+            fetch = _git(store, *auth_args, "fetch", env=auth_env)
+            if fetch.returncode != 0:
+                if token:
+                    res["auth_failed"] = True
+                    res["push_error"] = (
+                        f"{store}: fetch failed: {error_line(fetch.stderr, token)}"
+                    )
+                break
+
+            after_u = _git(store, "rev-parse", "@{u}")
+            if (
+                after_u.returncode != 0
+                or after_u.stdout.strip() == before_u.stdout.strip()
+            ):
+                break
+
+            res["auth_failed"] = False
+            ok, moved_now, conflict_reason = _integrate_upstream(
+                store, before_commit=False
+            )
+            moved.extend(moved_now)
+            if not ok:
+                res["conflict"] = True
+                res["reason"] = conflict_reason
+                res["push_error"] = conflict_reason
+                break
+
+            if res["committed"]:
+                sha = _git(store, "rev-parse", "--short", "HEAD")
+                if sha.returncode == 0:
+                    res["sha"] = sha.stdout.strip()
+                    res["reason"] = f"committed {res['sha']}: {msg}"
+
+            time.sleep(random.uniform(0.1, 0.5))
         return res
     finally:
         if moved:
