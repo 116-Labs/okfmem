@@ -159,6 +159,7 @@ def test_stale_pull_fails_fresh_and_fix_pulls(tmp_path):
     assert md.exit_code(after) == 0
 
 
+@pytest.mark.os_real
 def test_stale_index_lock_fails_git_state_and_fix_clears(tmp_path):
     store, _ = _make_healthy_store(tmp_path)
     lock = store / ".git" / "index.lock"
@@ -298,12 +299,38 @@ def test_no_upstream_shared_history_fix_sets_upstream(tmp_path):
 
     before = {r["id"]: r for r in md.run_doctor(str(store), fix=False)}
     assert before["remote"]["status"] == "fail"
+    assert before["remote"]["fix"] == "okfmem doctor --fix"
 
     after = md.run_doctor(str(store), fix=True)
     by_id = {r["id"]: r for r in after}
     assert by_id["remote"]["status"] == "ok"
     assert "origin/main" in by_id["remote"]["detail"]
     assert md.exit_code(after) == 0
+
+
+def test_no_upstream_missing_remote_branch_names_manual_push(tmp_path):
+    store, _ = _make_healthy_store(tmp_path, with_remote=False)
+    empty_bare = tmp_path / "empty-remote.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(empty_bare))
+    _git(store, "remote", "add", "origin", str(empty_bare))
+
+    res = md.check_remote(str(store))
+    assert res["status"] == "fail"
+    assert "--fix cannot set it" in res["detail"]
+    assert res["fix"] != "okfmem doctor --fix"
+    assert "push -u origin main" in res["fix"]
+
+
+def test_no_upstream_detached_head_names_manual_checkout(tmp_path):
+    store, _ = _make_healthy_store(tmp_path)
+    head_sha = _git(store, "rev-parse", "HEAD")
+    _git(store, "checkout", "--detach", head_sha)
+
+    res = md.check_remote(str(store))
+    assert res["status"] == "fail"
+    assert "detached HEAD" in res["detail"]
+    assert "--fix cannot set it" in res["detail"]
+    assert res["fix"] != "okfmem doctor --fix"
 
 
 def test_unpushed_over_24h_warns_and_fix_does_not_push(tmp_path):
@@ -383,6 +410,34 @@ def test_engine_behind_warns_with_update_hint(tmp_path, monkeypatch):
     assert res["fix"] == "okfmem update"
 
 
+def test_engine_stale_fetch_head_warns_with_update_check(tmp_path, monkeypatch):
+    store, _ = _make_healthy_store(tmp_path)
+    engine_remote = tmp_path / "engine-remote.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(engine_remote))
+    engine_clone = tmp_path / "engine"
+    _init_git_repo(engine_clone)
+    (engine_clone / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _git(engine_clone, "add", "-A")
+    _git(engine_clone, "commit", "-m", "v1")
+    _git(engine_clone, "remote", "add", "origin", str(engine_remote))
+    _git(engine_clone, "push", "-u", "origin", "main")
+    _git(engine_clone, "fetch", "origin")
+
+    monkeypatch.setattr(mu, "ENGINE", str(engine_clone))
+    fresh = md.check_engine(str(store))
+    assert fresh["status"] == "ok"
+    assert "up to date" in fresh["detail"]
+
+    fetch_head = engine_clone / ".git" / "FETCH_HEAD"
+    old = time.time() - (48 * 3600)
+    os.utime(fetch_head, (old, old))
+
+    stale = md.check_engine(str(store))
+    assert stale["status"] == "warn"
+    assert "engine not compared with origin/main since" in stale["detail"]
+    assert stale["fix"] == "okfmem update --check"
+
+
 def test_unlinked_repo_fails_link_with_init_hint(tmp_path, monkeypatch):
     store, _ = _make_healthy_store(tmp_path)
     monkeypatch.setattr(mi, "project_link_state", lambda _s: ("unlinked", "demo"))
@@ -392,6 +447,7 @@ def test_unlinked_repo_fails_link_with_init_hint(tmp_path, monkeypatch):
     assert res["fix"] == "okfmem init"
 
 
+@pytest.mark.os_real
 def test_abandoned_okfmem_rebase_fails_git_state_and_fix_aborts(
     tmp_path, start_mid_rebase,
 ):
@@ -412,19 +468,52 @@ def test_abandoned_okfmem_rebase_fails_git_state_and_fix_aborts(
 
     ms._write_rebase_marker(store)
     start_mid_rebase(str(store), reflog_action=ms._REBASE_REFLOG_ACTION)
-    # Rewrite marker PID to a dead PID (99999999) while preserving metadata.
+    # Age marker and orig-head together so Windows (_pid_alive -> None) and POSIX agree it is abandoned.
     marker = Path(ms._rebase_marker_path(str(store)))
     lines = marker.read_text(encoding="utf-8").splitlines()
-    marker.write_text(f"99999999 {time.time() - 3600}\n{lines[1]}\n", encoding="utf-8")
+    old = time.time() - ms.LOCK_STALE_SECONDS - 60
+    marker.write_text(f"99999999 {old}\n{lines[1]}\n", encoding="utf-8")
+    os.utime(marker, (old, old))
+    os.utime(store / ".git" / "rebase-merge" / "orig-head", (old, old))
 
     before = md.check_git_state(str(store))
     assert before["status"] == "fail"
-    assert "rebase" in before["detail"]
+    assert "abandoned okfmem rebase" in before["detail"]
+    assert before["fix"] == "okfmem doctor --fix"
 
     md.run_doctor(str(store), fix=True)
     after = md.check_git_state(str(store))
     assert after["status"] == "ok"
     assert not ms._rebase_in_progress(str(store))
+
+
+@pytest.mark.os_real
+def test_fresh_okfmem_rebase_with_unknown_pid_liveness_warns(
+    tmp_path, start_mid_rebase, monkeypatch,
+):
+    store, bare = _make_healthy_store(tmp_path)
+    other = tmp_path / "other"
+    _git(tmp_path, "clone", str(bare), str(other))
+    _git(other, "config", "user.name", "Other")
+    _git(other, "config", "user.email", "other@example.com")
+    _write_page(other, "remote-page")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-m", "remote page")
+    _git(other, "push", "origin", "main")
+
+    _write_page(store, "local-page")
+    _git(store, "add", "-A")
+    _git(store, "commit", "-m", "local page")
+
+    ms._write_rebase_marker(store)
+    start_mid_rebase(str(store), reflog_action=ms._REBASE_REFLOG_ACTION)
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: None)
+
+    res = md.check_git_state(str(store))
+    assert res["status"] == "warn"
+    assert "in progress" in res["detail"]
+    assert "outside okfmem" not in res["detail"]
+    assert res["fix"] is None
 
 
 def test_exit_2_when_git_unavailable_or_bad_args(tmp_path, monkeypatch):
@@ -437,6 +526,7 @@ def test_exit_2_when_git_unavailable_or_bad_args(tmp_path, monkeypatch):
     assert exc.value.code == 2
 
 
+@pytest.mark.os_real
 def test_dispatcher_routes_okfmem_doctor(tmp_path):
     store, _ = _make_healthy_store(tmp_path)
     r = subprocess.run(
@@ -463,6 +553,7 @@ def test_store_not_a_git_repo_and_empty_store_fail_store_check(tmp_path):
     assert "no pages" in res_empty["detail"]
 
 
+@pytest.mark.os_real
 def test_fresh_index_lock_is_not_flagged_or_deleted(tmp_path):
     store, _ = _make_healthy_store(tmp_path)
     lock = store / ".git" / "index.lock"

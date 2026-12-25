@@ -308,7 +308,7 @@ okfmem doctor --json          # JSON list of {id, status, detail, fix} for tools
 | `labels` | a durable page has no usable label (warn) | none |
 | `attached` | an attached store is not cloned, or its pull failed | pulls cloned attached stores |
 | `link` | the current repo is not linked | none; names `okfmem init` |
-| `engine` | the engine clone is behind its upstream (warn) | none; names `okfmem update` |
+| `engine` | the engine clone is behind its upstream or has not fetched for over 24 hours (warn) | none; names `okfmem update` or `okfmem update --check` |
 
 `--fix` never deletes a page, pushes, or replaces a store — a store with missing git objects is left untouched so a human can inspect it first.
 

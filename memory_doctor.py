@@ -184,10 +184,38 @@ def check_remote(store, now=None):
     up = _upstream_ro(store)
     if up:
         return _result("remote", "ok", f"tracking {up}", None)
+    quoted = mp._quote_store_arg(store)
     sym = _git_ro(store, "symbolic-ref", "--short", "HEAD")
-    if sym.returncode != 0:
-        return _result("remote", "fail", "no upstream tracking branch (detached HEAD)",
-                       "okfmem doctor --fix")
+    branch = sym.stdout.strip() if sym.returncode == 0 else ""
+    if not branch:
+        return _result(
+            "remote", "fail",
+            "no upstream tracking branch (detached HEAD; --fix cannot set it)",
+            f"git -C {quoted} checkout <branch>",
+        )
+    remote = ("origin" if "origin" in remotes
+              else (remotes[0] if len(remotes) == 1 else None))
+    if not remote:
+        return _result(
+            "remote", "fail",
+            "no upstream tracking branch (multiple remotes without origin; "
+            "--fix cannot set it)",
+            f"git -C {quoted} branch --set-upstream-to <remote>/{branch} {branch}",
+        )
+    remote_ref = f"{remote}/{branch}"
+    if _git_ro(store, "rev-parse", "--verify", f"refs/remotes/{remote_ref}").returncode != 0:
+        return _result(
+            "remote", "fail",
+            f"no upstream tracking branch ({remote_ref} missing; --fix cannot set it)",
+            f"git -C {quoted} push -u {remote} {branch}",
+        )
+    if _git_ro(store, "merge-base", "HEAD", f"refs/remotes/{remote_ref}").returncode != 0:
+        return _result(
+            "remote", "fail",
+            f"no upstream tracking branch ({branch} shares no history with {remote_ref}; "
+            "--fix cannot set it)",
+            f"git -C {quoted} branch --set-upstream-to {remote_ref} {branch}",
+        )
     return _result("remote", "fail", "no upstream tracking branch",
                    "okfmem doctor --fix")
 
@@ -235,20 +263,17 @@ def check_git_state(store, now=None):
 
     if rebase_dir is not None:
         marker = os.path.join(git_dir, ms._REBASE_MARKER)
-        if os.path.exists(marker):
+        if os.path.exists(marker) and ms._marker_matches_rebase(store, marker, rebase_dir):
             alive = ms._pid_alive(ms._lock_owner_pid(marker))
             age = ms._lock_age(marker)
             abandoned = alive is False or (
                 alive is None and age is not None and age > ms.LOCK_STALE_SECONDS
             )
-            if abandoned and ms._marker_matches_rebase(store, marker, rebase_dir):
+            if abandoned:
                 problems.append("abandoned okfmem rebase in progress")
                 auto_fixable = True
-            elif alive is True:
-                active_okfmem_rebase = True
             else:
-                problems.append("rebase in progress (started outside okfmem)")
-                manual_rebase = True
+                active_okfmem_rebase = True
         else:
             problems.append("rebase in progress (started outside okfmem)")
             manual_rebase = True
@@ -516,8 +541,22 @@ def check_link(store, now=None):
     return _result("link", "ok", "no Claude Code harness detected", None)
 
 
+def _engine_last_fetch_dt(engine, upstream):
+    fetch_dt = _last_fetch_dt(engine)
+    if fetch_dt is not None:
+        return fetch_dt
+    r = _git_ro(engine, "log", "-g", "-1", "--date=unix", "--format=%gd", upstream)
+    if r.returncode == 0:
+        raw = r.stdout.strip()
+        if raw.endswith("}") and "@{" in raw:
+            ts = raw.rsplit("@{", 1)[1][:-1]
+            if ts.isdigit():
+                return datetime.fromtimestamp(int(ts), timezone.utc)
+    return None
+
+
 def check_engine(store, now=None):
-    """Warn when the local okfmem engine clone is behind its upstream."""
+    """Warn when the local okfmem engine clone is behind or its ref is stale."""
     engine = mu.ENGINE
     if not _is_git_repo(engine):
         return _result("engine", "ok", "engine is not a git clone; skipped", None)
@@ -529,6 +568,20 @@ def check_engine(store, now=None):
     if behind > 0:
         return _result("engine", "warn", f"engine is {behind} commit(s) behind {up}",
                        "okfmem update")
+    fetch_dt = _engine_last_fetch_dt(engine, up)
+    if fetch_dt is None:
+        return _result(
+            "engine", "warn",
+            f"engine not compared with {up} (last fetch unknown)",
+            "okfmem update --check",
+        )
+    age = (_as_utc(now) - fetch_dt).total_seconds()
+    if age > STALE_SECONDS:
+        return _result(
+            "engine", "warn",
+            f"engine not compared with {up} since {_format_duration(age)} ago",
+            "okfmem update --check",
+        )
     short_cp = _git_ro(engine, "rev-parse", "--short", "HEAD")
     short = short_cp.stdout.strip() if short_cp.returncode == 0 else "?"
     return _result("engine", "ok", f"engine up to date ({short}, tracking {up})", None)
