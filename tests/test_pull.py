@@ -1119,3 +1119,314 @@ def test_stale_store_notice_concurrent_calls_emit_once(tmp_path):
 def test_quote_store_arg_windows_always_double_quoted():
     assert mp._quote_store_arg(r"C:\Stores\R&D", is_windows=True) == r'"C:\Stores\R&D"'
     assert mp._quote_store_arg(r"C:\Stores\team store", is_windows=True) == r'"C:\Stores\team store"'
+
+
+def _dead_pid():
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    return p.pid
+
+
+def _current_branch(repo):
+    return _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
+
+def _write_bound_marker(store, pid):
+    import json
+    rebase_dir = os.path.join(store, ".git", "rebase-merge")
+    with open(os.path.join(rebase_dir, "orig-head"), encoding="utf-8") as f:
+        orig_head = f.read().strip()
+    with open(os.path.join(rebase_dir, "head-name"), encoding="utf-8") as f:
+        head_name = f.read().strip()
+    marker = os.path.join(store, ".git", "okfmem-rebase")
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write(f"{pid}\n")
+        f.write(json.dumps({"orig_head": orig_head, "head_name": head_name, "onto": None}) + "\n")
+    return marker
+
+
+@pytest.mark.os_real
+def test_stale_index_lock_removed_and_pull_exits_zero(tmp_path, monkeypatch):
+    import time
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "2")
+    lock = os.path.join(store, ".git", "index.lock")
+    with open(lock, "w", encoding="utf-8") as f:
+        f.write("")
+    old = time.time() - 7200
+    os.utime(lock, (old, old))
+
+    monkeypatch.setattr(sys, "stdin", open(os.devnull, "r", encoding="utf-8"))
+    monkeypatch.setattr(sys, "argv", ["memory_pull", "--quiet", "--no-views",
+                                      "--store", store])
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    assert not os.path.exists(lock)
+    with open(os.path.join(store, "a.txt"), encoding="utf-8") as f:
+        assert f.read() == "2"
+
+
+@pytest.mark.os_real
+def test_stale_refs_lock_removed_and_pull_succeeds(tmp_path):
+    import time
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "2")
+    branch = _current_branch(store)
+    lock = os.path.join(store, ".git", "refs", "remotes", "origin", f"{branch}.lock")
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    with open(lock, "w", encoding="utf-8") as f:
+        f.write("")
+    old = time.time() - 7200
+    os.utime(lock, (old, old))
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert res["conflict"] is False
+    assert not os.path.exists(lock)
+    with open(os.path.join(store, "a.txt"), encoding="utf-8") as f:
+        assert f.read() == "2"
+
+
+@pytest.mark.os_real
+def test_young_index_lock_stays_and_reason_names_lock_not_conflict(tmp_path):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "2")
+    lock = os.path.join(store, ".git", "index.lock")
+    with open(lock, "w", encoding="utf-8") as f:
+        f.write("")
+
+    res = mp.pull_store(store)
+    assert os.path.exists(lock)
+    assert res["pulled"] is False
+    assert res["conflict"] is False
+    assert "index.lock" in res["reason"]
+    assert "conflict" not in res["reason"].lower()
+
+
+@pytest.mark.os_real
+def test_abandoned_okfmem_rebase_dead_pid_aborted_and_pull_continues(
+    tmp_path, start_mid_rebase
+):
+    import time
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _commit(store, "b.txt", "1")
+    _git(store, "push", "-q", "origin", "HEAD")
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+    with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
+        f.write("wip")
+
+    start_mid_rebase(store, reflog_action=ms._REBASE_REFLOG_ACTION)
+    assert mp._rebase_in_progress(store)
+    marker = _write_bound_marker(store, _dead_pid())
+    if os.name == "nt":
+        old = time.time() - ms.LOCK_STALE_SECONDS - 60
+        os.utime(marker, (old, old))
+        os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert res["conflict"] is False
+    assert not mp._rebase_in_progress(store)
+    assert not os.path.exists(marker)
+    with open(os.path.join(store, "b.txt"), encoding="utf-8") as f:
+        assert f.read() == "wip"
+    with open(os.path.join(store, "c.txt"), encoding="utf-8") as f:
+        assert f.read() == "remote"
+
+
+@pytest.mark.os_real
+def test_abandoned_okfmem_rebase_windows_age_fallback(
+    tmp_path, monkeypatch, start_mid_rebase
+):
+    import time
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+    start_mid_rebase(store, reflog_action=ms._REBASE_REFLOG_ACTION)
+    assert mp._rebase_in_progress(store)
+
+    marker = _write_bound_marker(store, 12345)
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: None)
+
+    young = mp.pull_store(store)
+    assert young["pulled"] is False
+    assert "rebase is already in progress" in young["reason"]
+    assert mp._rebase_in_progress(store)
+
+    old = time.time() - ms.LOCK_STALE_SECONDS - 60
+    os.utime(marker, (old, old))
+    os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert not mp._rebase_in_progress(store)
+
+
+@pytest.mark.os_real
+def test_rebase_without_marker_is_left_alone(tmp_path, start_mid_rebase):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+    start_mid_rebase(store)
+    assert mp._rebase_in_progress(store)
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is False
+    assert res["conflict"] is False
+    assert "rebase is already in progress" in res["reason"]
+    assert mp._rebase_in_progress(store)
+
+
+@pytest.mark.os_real
+def test_orphan_marker_does_not_abort_later_manual_rebase(
+    tmp_path, monkeypatch, start_mid_rebase
+):
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+
+    ms._write_rebase_marker(store)
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: False)
+
+    start_mid_rebase(store)
+    assert mp._rebase_in_progress(store)
+    with open(os.path.join(store, "d.txt"), "w", encoding="utf-8") as f:
+        f.write("uncommitted manual resolution")
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is False
+    assert "rebase is already in progress" in res["reason"]
+    assert mp._rebase_in_progress(store)
+    with open(os.path.join(store, "d.txt"), encoding="utf-8") as f:
+        assert f.read() == "uncommitted manual resolution"
+
+
+@pytest.mark.os_real
+def test_pull_keeps_marker_when_abort_is_blocked_by_index_lock(
+    tmp_path, monkeypatch
+):
+    import time
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "remote", "REMOTE", fname="a.txt")
+    _commit(store, "a.txt", "LOCAL")
+
+    real_safe_git = mp._safe_git
+    lock = os.path.join(store, ".git", "index.lock")
+
+    def locking_safe_git(s, *args, **kwargs):
+        if args[:2] == ("rebase", "--abort"):
+            with open(lock, "w", encoding="utf-8") as f:
+                f.write("")
+        return real_safe_git(s, *args, **kwargs)
+
+    monkeypatch.setattr(mp, "_safe_git", locking_safe_git)
+    res = mp.pull_store(store)
+    assert res["conflict"] is True
+    assert mp._rebase_in_progress(store)
+    marker = ms._rebase_marker_path(store)
+    assert os.path.exists(marker)
+
+    os.remove(lock)
+    monkeypatch.setattr(mp, "_safe_git", real_safe_git)
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: False)
+    if os.name == "nt":
+        old = time.time() - ms.LOCK_STALE_SECONDS - 60
+        os.utime(marker, (old, old))
+        os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
+
+    retry = mp.pull_store(store)
+    assert retry["conflict"] is True
+    assert not mp._rebase_in_progress(store)
+    assert not os.path.exists(marker)
+
+
+@pytest.mark.os_real
+def test_pull_writes_and_clears_rebase_marker_on_normal_rebase(
+    tmp_path, monkeypatch
+):
+    import json
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "remote", "2", fname="b.txt")
+    _commit(store, "c.txt", "local")
+
+    real_safe_git = mp._safe_git
+    seen = []
+
+    def spying_safe_git(s, *args, **kwargs):
+        if "pull" in args and "--rebase" in args:
+            marker = ms._rebase_marker_path(s)
+            assert os.path.exists(marker)
+            lines = open(marker, encoding="utf-8").read().splitlines()
+            meta = json.loads(lines[1])
+            assert meta["orig_head"]
+            assert meta["head_name"]
+            seen.append(meta)
+        return real_safe_git(s, *args, **kwargs)
+
+    monkeypatch.setattr(mp, "_safe_git", spying_safe_git)
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert len(seen) == 1
+    assert not os.path.exists(ms._rebase_marker_path(store))
+
+
+@pytest.mark.os_real
+def test_abandoned_okfmem_rebase_past_50_reflog_entries_is_recovered(
+    tmp_path, monkeypatch, start_mid_rebase
+):
+    import time
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+    start_mid_rebase(store, reflog_action=ms._REBASE_REFLOG_ACTION)
+    assert mp._rebase_in_progress(store)
+
+    for i in range(55):
+        _git(store, "commit", "--allow-empty", "-qm", f"step {i}")
+
+    marker = _write_bound_marker(store, 99999999)
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: False)
+    if os.name == "nt":
+        old = time.time() - ms.LOCK_STALE_SECONDS - 60
+        os.utime(marker, (old, old))
+        os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
+
+    reflog = _git(store, "log", "-g", "--format=%gs", "HEAD").stdout.splitlines()
+    start_idx = next(
+        i for i, entry in enumerate(reflog)
+        if entry.startswith(f"{ms._REBASE_REFLOG_ACTION} (start):")
+    )
+    assert start_idx > 50, f"expected start entry past 50, got {start_idx}"
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert not mp._rebase_in_progress(store)
+    assert os.path.exists(os.path.join(store, "c.txt"))
+    assert os.path.exists(os.path.join(store, "d.txt"))
+
+
+@pytest.mark.os_real
+def test_real_content_conflict_still_exits_one(tmp_path, monkeypatch):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "remote", "REMOTE", fname="a.txt")
+    _commit(store, "a.txt", "LOCAL")
+
+    monkeypatch.setattr(sys, "stdin", open(os.devnull, "r", encoding="utf-8"))
+    monkeypatch.setattr(sys, "argv", ["memory_pull", "--quiet", "--no-views",
+                                      "--store", store])
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 1

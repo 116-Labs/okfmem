@@ -538,3 +538,153 @@ def test_push_never_uses_force_flags(tmp_path, monkeypatch):
         assert "--force" not in args
         assert "--force-with-lease" not in args
         assert "-f" not in args
+
+
+@pytest.mark.os_real
+def test_sync_clears_stale_locks_before_staging(tmp_path):
+    import time
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "2")
+    branch = _git(store, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    locks = [
+        os.path.join(store, ".git", "index.lock"),
+        os.path.join(store, ".git", "refs", "remotes", "origin", f"{branch}.lock"),
+    ]
+    old = time.time() - 7200
+    for lock in locks:
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        with open(lock, "w", encoding="utf-8") as f:
+            f.write("")
+        os.utime(lock, (old, old))
+
+    with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
+        f.write("wip")
+
+    res = ms.sync_store(store, "sync after stale locks")
+    assert res["conflict"] is False
+    assert res["committed"] is True
+    assert res["pushed"] is True
+    for lock in locks:
+        assert not os.path.exists(lock)
+    with open(os.path.join(store, "a.txt"), encoding="utf-8") as f:
+        assert f.read() == "2"
+
+
+@pytest.mark.os_real
+def test_sync_aborts_abandoned_okfmem_rebase_before_staging(
+    tmp_path, start_mid_rebase
+):
+    import json
+    import sys
+    import time
+
+    origin, store = _seed(tmp_path)
+    _commit(store, "b.txt", "1")
+    _git(store, "push", "-q", "origin", "HEAD")
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+    with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
+        f.write("wip")
+
+    start_mid_rebase(store, reflog_action=ms._REBASE_REFLOG_ACTION)
+    assert ms._rebase_in_progress(store)
+
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    rebase_dir = os.path.join(store, ".git", "rebase-merge")
+    with open(os.path.join(rebase_dir, "orig-head"), encoding="utf-8") as f:
+        orig_head = f.read().strip()
+    with open(os.path.join(rebase_dir, "head-name"), encoding="utf-8") as f:
+        head_name = f.read().strip()
+    marker = os.path.join(store, ".git", "okfmem-rebase")
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write(f"{p.pid}\n")
+        f.write(json.dumps({"orig_head": orig_head, "head_name": head_name, "onto": None}) + "\n")
+    if os.name == "nt":
+        old = time.time() - ms.LOCK_STALE_SECONDS - 60
+        os.utime(marker, (old, old))
+        os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
+
+    res = ms.sync_store(store, "sync after abandoned rebase")
+    assert res["conflict"] is False
+    assert res["committed"] is True
+    assert res["pushed"] is True
+    assert not ms._rebase_in_progress(store)
+    assert not os.path.exists(marker)
+    with open(os.path.join(store, "b.txt"), encoding="utf-8") as f:
+        assert f.read() == "wip"
+    with open(os.path.join(store, "c.txt"), encoding="utf-8") as f:
+        assert f.read() == "remote"
+
+
+@pytest.mark.os_real
+def test_sync_keeps_marker_when_abort_is_blocked_by_index_lock(
+    tmp_path, monkeypatch
+):
+    import time
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "remote", "REMOTE", fname="a.txt")
+    _commit(store, "a.txt", "LOCAL")
+
+    real_git = ms._git
+    lock = os.path.join(store, ".git", "index.lock")
+
+    def locking_git(s, *args, **kwargs):
+        if args == ("rebase", "--abort"):
+            with open(lock, "w", encoding="utf-8") as f:
+                f.write("")
+        return real_git(s, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", locking_git)
+    res = ms.sync_store(store, "sync conflict")
+    assert res["conflict"] is True
+    assert ms._rebase_in_progress(store)
+    marker = ms._rebase_marker_path(store)
+    assert os.path.exists(marker)
+
+    os.remove(lock)
+    monkeypatch.setattr(ms, "_git", real_git)
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: False)
+    if os.name == "nt":
+        old = time.time() - ms.LOCK_STALE_SECONDS - 60
+        os.utime(marker, (old, old))
+        os.utime(os.path.join(store, ".git", "rebase-merge", "orig-head"), (old, old))
+
+    retry = ms.sync_store(store, "sync retry")
+    assert retry["conflict"] is True
+    assert not ms._rebase_in_progress(store)
+    assert not os.path.exists(marker)
+
+
+@pytest.mark.os_real
+def test_sync_writes_and_clears_rebase_marker_on_normal_rebase(
+    tmp_path, monkeypatch
+):
+    import json
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "remote", "2", fname="b.txt")
+    _commit(store, "c.txt", "local")
+
+    real_git = ms._git
+    seen = []
+
+    def spying_git(s, *args, **kwargs):
+        if args[:1] == ("rebase",) and "--autostash" in args:
+            marker = ms._rebase_marker_path(s)
+            assert os.path.exists(marker)
+            lines = open(marker, encoding="utf-8").read().splitlines()
+            meta = json.loads(lines[1])
+            assert meta["orig_head"]
+            assert meta["head_name"]
+            assert meta["onto"]
+            seen.append(meta)
+        return real_git(s, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", spying_git)
+    res = ms.sync_store(store, "sync normal rebase")
+    assert res["conflict"] is False
+    assert res["pushed"] is True
+    assert len(seen) == 1
+    assert not os.path.exists(ms._rebase_marker_path(store))

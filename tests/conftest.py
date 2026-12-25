@@ -1,8 +1,11 @@
 import atexit
 import os
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -59,3 +62,37 @@ def isolated_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+
+
+@pytest.fixture
+def start_mid_rebase(tmp_path):
+    """Pause an interactive rebase mid-flight using a shell-safe sequence editor."""
+    editor_script = tmp_path / "_seq_edit.py"
+    editor_script.write_text(
+        "import sys\n"
+        "p = sys.argv[1]\n"
+        "t = open(p, encoding='utf-8').read()\n"
+        "open(p, 'w', encoding='utf-8').write(t.replace('pick ', 'edit ', 1))\n",
+        encoding="utf-8",
+    )
+    editor_cmd = (
+        f"{shlex.quote(Path(sys.executable).as_posix())} "
+        f"{shlex.quote(editor_script.as_posix())}"
+    )
+
+    def _start(store, reflog_action=None):
+        fetch = subprocess.run(
+            ["git", "-C", store, "fetch", "-q"],
+            capture_output=True, text=True,
+        )
+        assert fetch.returncode == 0, fetch.stderr
+        env = {**os.environ, "GIT_SEQUENCE_EDITOR": editor_cmd}
+        if reflog_action:
+            env["GIT_REFLOG_ACTION"] = reflog_action
+        r = subprocess.run(
+            ["git", "rebase", "--autostash", "-i", "@{u}"],
+            cwd=store, capture_output=True, text=True, env=env,
+        )
+        assert r.returncode == 0, r.stderr
+
+    return _start
