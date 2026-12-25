@@ -74,6 +74,9 @@ from memory_frontmatter import is_stub_state_text
 # releasing it) and is broken rather than left to deadlock future syncs.
 LOCK_STALE_SECONDS = 600  # 10 minutes
 PUSH_RACE_ATTEMPTS = 3
+GIT_LOCK_STALE_SECONDS = 3600  # 1 hour; git holds its own locks for seconds
+_GIT_LOCK_NAMES = ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "shallow.lock")
+_REBASE_MARKER = "okfmem-rebase"
 
 
 def _git(store, *args, env=None, timeout=120, encoding=None, binary=False):
@@ -315,6 +318,67 @@ def _rebase_in_progress(store):
     return os.path.isdir(os.path.join(git_dir, "rebase-merge")) or os.path.isdir(
         os.path.join(git_dir, "rebase-apply")
     )
+
+
+def _rebase_marker_path(store):
+    return os.path.join(_git_dir(store), _REBASE_MARKER)
+
+
+def _write_rebase_marker(store):
+    path = _rebase_marker_path(store)
+    if not os.path.isdir(os.path.dirname(path)):
+        return
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"{os.getpid()} {time.time()}\n")
+    except OSError:
+        pass
+
+
+def _remove_rebase_marker(store):
+    try:
+        os.remove(_rebase_marker_path(store))
+    except OSError:
+        pass
+
+
+def clear_stale_git_state(store):
+    """Remove >1h git lockfiles and abort any abandoned okfmem-started rebase.
+    Never aborts a rebase without an `okfmem-rebase` marker (#318)."""
+    git_dir = _git_dir(store)
+    if not os.path.isdir(git_dir):
+        return
+
+    candidates = [os.path.join(git_dir, name) for name in _GIT_LOCK_NAMES]
+    refs_dir = os.path.join(git_dir, "refs")
+    if os.path.isdir(refs_dir):
+        for root, _dirs, files in os.walk(refs_dir):
+            for name in files:
+                if name.endswith(".lock"):
+                    candidates.append(os.path.join(root, name))
+
+    for path in candidates:
+        age = _lock_age(path)
+        if age is not None and age > GIT_LOCK_STALE_SECONDS:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    marker = os.path.join(git_dir, _REBASE_MARKER)
+    if not os.path.exists(marker):
+        return
+    alive = _pid_alive(_lock_owner_pid(marker))
+    age = _lock_age(marker)
+    abandoned = alive is False or (alive is None and age is not None and age > LOCK_STALE_SECONDS)
+    if not abandoned:
+        return
+    if _rebase_in_progress(store):
+        abort = _git(store, "rebase", "--abort")
+        if abort.returncode == 0 or not _rebase_in_progress(store):
+            _remove_rebase_marker(store)
+    else:
+        _remove_rebase_marker(store)
 
 
 _UNMERGED_CODES = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
@@ -837,18 +901,22 @@ def _integrate_upstream(store, before_commit=True):
         "resolve ~/okfmem-store by hand;"
         + suffix
     )
-    rb = _git(store, "rebase", "--autostash", "@{u}")
-    if rb.returncode != 0:
-        if not _finish_rebase_with_autoresolve(store, prefer_local=True):
-            _git(store, "rebase", "--abort")
-            return False, moved, conflict_msg
-    if _has_unmerged_paths(store):
-        if _auto_resolve_conflicts(store, prefer_local=True):
-            _git(store, "stash", "drop")
-        else:
-            _git(store, "reset", "--hard", "ORIG_HEAD")
-            _git(store, "stash", "pop")
-            return False, moved, conflict_msg
+    _write_rebase_marker(store)
+    try:
+        rb = _git(store, "rebase", "--autostash", "@{u}")
+        if rb.returncode != 0:
+            if not _finish_rebase_with_autoresolve(store, prefer_local=True):
+                _git(store, "rebase", "--abort")
+                return False, moved, conflict_msg
+        if _has_unmerged_paths(store):
+            if _auto_resolve_conflicts(store, prefer_local=True):
+                _git(store, "stash", "drop")
+            else:
+                _git(store, "reset", "--hard", "ORIG_HEAD")
+                _git(store, "stash", "pop")
+                return False, moved, conflict_msg
+    finally:
+        _remove_rebase_marker(store)
     return True, moved, ""
 
 
@@ -893,6 +961,7 @@ def sync_store(store, message, do_push=True, do_pull=True, token=None, author=No
         return res
     moved = []
     try:
+        clear_stale_git_state(store)
         # A human (or another session) is mid hand-resolve of a store conflict
         # — `.git/rebase-merge` is present and the working tree may hold literal
         # conflict markers. Bail BEFORE any `add -A`/commit/push, fail-open, so

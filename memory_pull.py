@@ -293,6 +293,15 @@ def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
             res["reason"] = "another okfmem sync/pull holds the lock; skipped."
             return res
 
+        ms.clear_stale_git_state(store)
+
+        # Check before fetch/rev-parse @{u}: a mid-rebase store has a detached
+        # HEAD, so @{u} would otherwise fail as "no upstream configured".
+        if _rebase_in_progress(store):
+            res["reason"] = ("a rebase is already in progress in the store; "
+                             "skipped.")
+            return res
+
         fetch = _safe_git(store, *auth_args, "fetch", timeout=timeout, env=auth_env)
         if fetch.returncode != 0 and token:
             res["auth_failed"] = True
@@ -382,45 +391,54 @@ def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
                              "skipped.")
             return res
 
-        rb = _safe_git(store, *auth_args, "pull", "--rebase", "--autostash",
-                       timeout=timeout, env=auth_env)
-        if rb.returncode != 0:
-            # #25, #80: a conflict confined to STATE.md snapshots, registry.json
-            # or page bookkeeping is auto-resolved (prefer_local=False — a
-            # read-side pull prefers the incoming snapshot on a tie; registry.json
-            # takes union of maps); real page content or MEMORY.md falls through
-            # to the normal abort so a human reconciles it. Post-fetch the
-            # rebase is local-only, so ms helpers (no _safe_git wrapper)
-            # are fine here.
-            if not ms._finish_rebase_with_autoresolve(
-                    store, prefer_local=False):
-                _safe_git(store, "rebase", "--abort")
-                res["conflict"] = True
-                res["reason"] = ("pull --rebase conflict — resolve the store "
-                                 "by hand; tree left clean (rebase aborted).")
-                return res
-        if ms._has_unmerged_paths(store):
-            # The rebase completed (branch moved) but the trailing
-            # autostash-pop conflicted — git exits 0 for that, so it must be
-            # caught here (same latent gap #26 closed in memory_sync). #25/#80:
-            # a STATE.md-, registry.json- or bookkeeping-only pop conflict is
-            # resolved in place
-            # and the retained autostash dropped; the mixed reset then unstages
-            # the resolution so surviving local edits sit in the working tree
-            # exactly as a clean autostash-pop would have left them.
-            # Anything else: undo the rebase (ORIG_HEAD) and re-apply the
-            # stash, restoring the original dirty tree for a human.
-            if ms._auto_resolve_conflicts(store, prefer_local=False):
-                _safe_git(store, "stash", "drop")
-                _safe_git(store, "reset", "-q")
-            else:
-                _safe_git(store, "reset", "--hard", "ORIG_HEAD")
-                _safe_git(store, "stash", "pop")
-                res["conflict"] = True
-                res["reason"] = ("pull --rebase autostash conflict — resolve "
-                                 "the store by hand; original tree restored "
-                                 "(rebase undone).")
-                return res
+        ms._write_rebase_marker(store)
+        try:
+            rb = _safe_git(store, *auth_args, "pull", "--rebase", "--autostash",
+                           timeout=timeout, env=auth_env)
+            if rb.returncode != 0:
+                if not ms._has_unmerged_paths(store):
+                    if _rebase_in_progress(store):
+                        _safe_git(store, "rebase", "--abort")
+                    res["reason"] = ms.error_line(rb.stderr, token)
+                    return res
+                # #25, #80: a conflict confined to STATE.md snapshots, registry.json
+                # or page bookkeeping is auto-resolved (prefer_local=False — a
+                # read-side pull prefers the incoming snapshot on a tie; registry.json
+                # takes union of maps); real page content or MEMORY.md falls through
+                # to the normal abort so a human reconciles it. Post-fetch the
+                # rebase is local-only, so ms helpers (no _safe_git wrapper)
+                # are fine here.
+                if not ms._finish_rebase_with_autoresolve(
+                        store, prefer_local=False):
+                    _safe_git(store, "rebase", "--abort")
+                    res["conflict"] = True
+                    res["reason"] = ("pull --rebase conflict — resolve the store "
+                                     "by hand; tree left clean (rebase aborted).")
+                    return res
+            if ms._has_unmerged_paths(store):
+                # The rebase completed (branch moved) but the trailing
+                # autostash-pop conflicted — git exits 0 for that, so it must be
+                # caught here (same latent gap #26 closed in memory_sync). #25/#80:
+                # a STATE.md-, registry.json- or bookkeeping-only pop conflict is
+                # resolved in place
+                # and the retained autostash dropped; the mixed reset then unstages
+                # the resolution so surviving local edits sit in the working tree
+                # exactly as a clean autostash-pop would have left them.
+                # Anything else: undo the rebase (ORIG_HEAD) and re-apply the
+                # stash, restoring the original dirty tree for a human.
+                if ms._auto_resolve_conflicts(store, prefer_local=False):
+                    _safe_git(store, "stash", "drop")
+                    _safe_git(store, "reset", "-q")
+                else:
+                    _safe_git(store, "reset", "--hard", "ORIG_HEAD")
+                    _safe_git(store, "stash", "pop")
+                    res["conflict"] = True
+                    res["reason"] = ("pull --rebase autostash conflict — resolve "
+                                     "the store by hand; original tree restored "
+                                     "(rebase undone).")
+                    return res
+        finally:
+            ms._remove_rebase_marker(store)
         res["pulled"] = True
         res["reason"] = "rebased onto remote."
         return res

@@ -1119,3 +1119,162 @@ def test_stale_store_notice_concurrent_calls_emit_once(tmp_path):
 def test_quote_store_arg_windows_always_double_quoted():
     assert mp._quote_store_arg(r"C:\Stores\R&D", is_windows=True) == r'"C:\Stores\R&D"'
     assert mp._quote_store_arg(r"C:\Stores\team store", is_windows=True) == r'"C:\Stores\team store"'
+
+
+def _dead_pid():
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    return p.pid
+
+
+def _current_branch(repo):
+    return _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
+
+def _start_mid_rebase(store):
+    _git(store, "fetch", "-q")
+    script = (
+        "import sys; p=sys.argv[1]; "
+        "t=open(p, encoding='utf-8').read(); "
+        "open(p, 'w', encoding='utf-8').write(t.replace('pick ', 'edit ', 1))"
+    )
+    env = {**os.environ, "GIT_SEQUENCE_EDITOR": f"{sys.executable} -c \"{script}\""}
+    r = subprocess.run(
+        ["git", "rebase", "--autostash", "-i", "@{u}"],
+        cwd=store, capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert mp._rebase_in_progress(store)
+
+
+def test_stale_index_lock_removed_and_pull_exits_zero(tmp_path, monkeypatch):
+    import time
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "2")
+    lock = os.path.join(store, ".git", "index.lock")
+    with open(lock, "w", encoding="utf-8") as f:
+        f.write("")
+    old = time.time() - 7200
+    os.utime(lock, (old, old))
+
+    monkeypatch.setattr(sys, "stdin", open(os.devnull, "r", encoding="utf-8"))
+    monkeypatch.setattr(sys, "argv", ["memory_pull", "--quiet", "--no-views",
+                                      "--store", store])
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    assert not os.path.exists(lock)
+    with open(os.path.join(store, "a.txt"), encoding="utf-8") as f:
+        assert f.read() == "2"
+
+
+def test_stale_refs_lock_removed_and_pull_succeeds(tmp_path):
+    import time
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "2")
+    branch = _current_branch(store)
+    lock = os.path.join(store, ".git", "refs", "remotes", "origin", f"{branch}.lock")
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    with open(lock, "w", encoding="utf-8") as f:
+        f.write("")
+    old = time.time() - 7200
+    os.utime(lock, (old, old))
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert res["conflict"] is False
+    assert not os.path.exists(lock)
+    with open(os.path.join(store, "a.txt"), encoding="utf-8") as f:
+        assert f.read() == "2"
+
+
+def test_young_index_lock_stays_and_reason_names_lock_not_conflict(tmp_path):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "2")
+    lock = os.path.join(store, ".git", "index.lock")
+    with open(lock, "w", encoding="utf-8") as f:
+        f.write("")
+
+    res = mp.pull_store(store)
+    assert os.path.exists(lock)
+    assert res["pulled"] is False
+    assert res["conflict"] is False
+    assert "index.lock" in res["reason"]
+    assert "conflict" not in res["reason"].lower()
+
+
+def test_abandoned_okfmem_rebase_dead_pid_aborted_and_pull_continues(tmp_path):
+    origin, store = _seed(tmp_path)
+    _commit(store, "b.txt", "1")
+    _git(store, "push", "-q", "origin", "HEAD")
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+    with open(os.path.join(store, "b.txt"), "w", encoding="utf-8") as f:
+        f.write("wip")
+
+    _start_mid_rebase(store)
+    marker = os.path.join(store, ".git", "okfmem-rebase")
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write(f"{_dead_pid()}\n")
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert res["conflict"] is False
+    assert not mp._rebase_in_progress(store)
+    assert not os.path.exists(marker)
+    with open(os.path.join(store, "b.txt"), encoding="utf-8") as f:
+        assert f.read() == "wip"
+    with open(os.path.join(store, "c.txt"), encoding="utf-8") as f:
+        assert f.read() == "remote"
+
+
+def test_abandoned_okfmem_rebase_windows_age_fallback(tmp_path, monkeypatch):
+    import time
+    import memory_sync as ms
+
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+    _start_mid_rebase(store)
+
+    marker = os.path.join(store, ".git", "okfmem-rebase")
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write("12345\n")
+    monkeypatch.setattr(ms, "_pid_alive", lambda _pid: None)
+
+    young = mp.pull_store(store)
+    assert young["pulled"] is False
+    assert "rebase is already in progress" in young["reason"]
+    assert mp._rebase_in_progress(store)
+
+    old = time.time() - ms.LOCK_STALE_SECONDS - 60
+    os.utime(marker, (old, old))
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert not mp._rebase_in_progress(store)
+
+
+def test_rebase_without_marker_is_left_alone(tmp_path):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "remote", fname="c.txt")
+    _commit(store, "d.txt", "local")
+    _start_mid_rebase(store)
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is False
+    assert res["conflict"] is False
+    assert "rebase is already in progress" in res["reason"]
+    assert mp._rebase_in_progress(store)
+
+
+def test_real_content_conflict_still_exits_one(tmp_path, monkeypatch):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "remote", "REMOTE", fname="a.txt")
+    _commit(store, "a.txt", "LOCAL")
+
+    monkeypatch.setattr(sys, "stdin", open(os.devnull, "r", encoding="utf-8"))
+    monkeypatch.setattr(sys, "argv", ["memory_pull", "--quiet", "--no-views",
+                                      "--store", store])
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 1
