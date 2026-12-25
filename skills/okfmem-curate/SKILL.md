@@ -223,7 +223,7 @@ Once approved:
    okfmem reindex --report --store "$STORE_PATH"
    ```
 
-   `--verify` exits **1** on any dangling pointer or orphan in the compiled view; a non-zero exit means the pages are inconsistent (for example a deleted page still referenced) — fix the pages and recompile before reporting success. Never fix it by editing the compiled index.
+   `--verify` exits **1** on any dangling pointer or orphan in the compiled view, or any unlabeled page in `pages/`; a non-zero exit means the pages are inconsistent (for example a deleted page still referenced or a page missing labels) — fix the pages and recompile before reporting success. Never fix it by editing the compiled index.
 6. Verify each **graduate**: confirm the rule landed and the source moved.
 
    ```bash

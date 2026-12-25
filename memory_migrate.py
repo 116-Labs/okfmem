@@ -495,10 +495,16 @@ def migrate(
         if os.path.isdir(vdir):
             scan = mr.Scan(vdir)
             if not scan.ok:
-                print(
-                    f"error: dangling links or orphans in compiled view '{proj}'",
-                    file=sys.stderr,
-                )
+                if scan.unlabeled:
+                    print(
+                        f"error: unlabeled pages in pages/: {', '.join(scan.unlabeled)}",
+                        file=sys.stderr,
+                    )
+                if scan.dangling or scan.orphans or scan.orphan_indexes:
+                    print(
+                        f"error: dangling links or orphans in compiled view '{proj}'",
+                        file=sys.stderr,
+                    )
                 return 1
 
     print("Post-migration check: okfmem reindex --verify passed.", file=out)

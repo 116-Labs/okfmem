@@ -189,3 +189,83 @@ def test_page_paths_flat_layout(tmp_path):
     (pages_dir / "archive" / "c.md").write_text(page("name: c"), encoding="utf-8")
     assert fmod.page_paths(str(tmp_path)) == [str(pages_dir / "a.md"), str(pages_dir / "b.md")]
 
+
+def test_parse_labels_nested_block_under_metadata():
+    text = page(
+        "name: some-page",
+        'description: "desc"',
+        "metadata:",
+        "  type: project",
+        "  labels:",
+        "    - repo:demo",
+        "    - stack:python",
+    )
+    assert labels(text) == ["repo:demo", "stack:python"]
+
+
+def test_parse_labels_nested_inline_under_metadata():
+    text = page(
+        "name: some-page",
+        "metadata:",
+        "  type: project",
+        "  labels: [repo:demo, Stack:Python]",
+    )
+    assert labels(text) == ["repo:demo", "stack:python"]
+
+
+def test_parse_labels_top_level_wins_over_metadata():
+    text = page(
+        "name: some-page",
+        "labels: [repo:top]",
+        "metadata:",
+        "  labels:",
+        "    - repo:nested",
+    )
+    assert labels(text) == ["repo:top"]
+
+
+def test_parse_labels_ignores_indented_outside_metadata():
+    text = page(
+        "name: some-page",
+        "other:",
+        "  labels:",
+        "    - repo:ignored",
+        "extra:",
+        "  labels: [repo:also-ignored]",
+    )
+    assert labels(text) == []
+
+
+def test_merge_labels_updates_nested_metadata_list_preserving_other_bytes():
+    block_text = page(
+        "name: some-page",
+        "metadata:",
+        "  type: project",
+        "  labels:",
+        "    - repo:demo",
+        "scope: evergreen",
+    )
+    out = fmod.merge_labels(block_text, ["stack:python"])
+    assert out == page(
+        "name: some-page",
+        "metadata:",
+        "  type: project",
+        "  labels: [repo:demo, stack:python]",
+        "scope: evergreen",
+    )
+
+    inline_text = page(
+        "name: some-page",
+        "metadata:",
+        "  type: project",
+        "  labels: [repo:demo]",
+    )
+    assert fmod.merge_labels(inline_text, ["repo:demo"]) == inline_text
+    assert fmod.merge_labels(inline_text, ["stack:python"]) == page(
+        "name: some-page",
+        "metadata:",
+        "  type: project",
+        "  labels: [repo:demo, stack:python]",
+    )
+
+
