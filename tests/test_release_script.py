@@ -6,8 +6,10 @@ check-runs query with $GH_CI.
 """
 import os
 import shutil
+import signal
 import stat
 import subprocess
+import time
 
 import pytest
 
@@ -31,9 +33,32 @@ elif args[:2] == ["release", "view"]:
     else:
         print(os.environ.get("GH_LATEST", ""))
 elif args[:2] == ["pr", "create"]:
+    if "--body-file" in args and os.environ.get("GH_PR_BODY"):
+        idx = args.index("--body-file") + 1
+        with open(args[idx]) as bf, open(os.environ["GH_PR_BODY"], "w") as out:
+            out.write(bf.read())
     print("https://example.invalid/pull/1")
 elif args[:2] == ["release", "create"] and os.environ.get("GH_FAIL_RELEASE"):
     sys.exit("HTTP 401: Bad credentials")
+"""
+
+FAKE_UNAME = r"""#!/usr/bin/env python3
+import os, sys
+if sys.argv[1:] == ["-s"] and os.environ.get("GATE_OS"):
+    print(os.environ["GATE_OS"])
+else:
+    print(os.uname().sysname)
+"""
+
+FAKE_GATE_TEST = r"""import os, sys, time
+if os.environ.get("GATE_LOG"):
+    with open(os.environ["GATE_LOG"], "w") as f:
+        f.write(f"slice={os.environ.get('OKFMEM_TEST_SLICE', '')}\n")
+        f.write(f"tmpdir={os.environ.get('TMPDIR', '')}\n")
+        f.write(f"cwd={os.getcwd()}\n")
+if os.environ.get("GATE_SLEEP"):
+    time.sleep(float(os.environ["GATE_SLEEP"]))
+sys.exit(int(os.environ.get("GATE_EXIT", "0")))
 """
 
 
@@ -55,6 +80,7 @@ def repo(tmp_path, monkeypatch):
     _git(work, "remote", "add", "origin", str(bare))
     (work / "scripts").mkdir()
     shutil.copy(os.path.join(ROOT, "scripts", "check-leaks.py"), work / "scripts")
+    (work / "scripts" / "gate_test.py").write_text(FAKE_GATE_TEST)
     (work / "VERSION").write_text("0.2.4\n")
     _git(work, "add", "-A")
     _git(work, "commit", "-q", "-m", "chore(release): v0.2.4 — base")
@@ -66,19 +92,23 @@ def repo(tmp_path, monkeypatch):
     _git(work, "add", "b.txt")
     _git(work, "commit", "-q", "-m", "fix(y): fix b (#2)")
     _git(work, "push", "-q", "-u", "origin", "main", "--tags")
+    (work / ".git" / "release-mac-gate").write_text(_git(work, "rev-parse", "HEAD") + "\n")
 
     bindir = tmp_path / "bin"
     bindir.mkdir()
     gh = bindir / "gh"
     gh.write_text(FAKE_GH)
     gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+    uname = bindir / "uname"
+    uname.write_text(FAKE_UNAME)
+    uname.chmod(uname.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     log = tmp_path / "gh.log"
     log.write_text("")
     monkeypatch.setenv("GH_LOG", str(log))
     notes = tmp_path / "notes.md"
     notes.write_text("- added a (#1)\n- fixed b (#2)\n")
-    return {"work": work, "bare": bare, "log": log, "notes": notes}
+    return {"work": work, "bare": bare, "log": log, "notes": notes, "tmp": tmp_path}
 
 
 def rel(r, *args, env=None):
@@ -275,3 +305,107 @@ def test_publish_dry_run_writes_nothing(repo):
                           cwd=repo["work"]).returncode != 0
     assert not remote_has(repo, "refs/tags/v0.3.0")
     assert "release create" not in repo["log"].read_text()
+
+
+# ---------------------------------------------------------------- gate & mac gate enforcement
+
+def _gate_record(work):
+    return work / _git(work, "rev-parse", "--git-path", "release-mac-gate")
+
+
+def test_gate_refuses_non_macos(repo):
+    p = rel(repo, "gate", env={"GATE_OS": "Linux"})
+    assert p.returncode == 1
+    assert "macOS" in p.stderr
+
+
+def test_gate_pass_records_commit_and_keeps_status_clean(repo):
+    record = _gate_record(repo["work"])
+    record.unlink()
+    gate_log = repo["tmp"] / "gate.log"
+    p = rel(repo, "gate", env={"GATE_OS": "Darwin", "GATE_LOG": str(gate_log)})
+    assert p.returncode == 0, p.stderr
+    head = _git(repo["work"], "rev-parse", "origin/main")
+    assert record.read_text().strip() == head
+    assert _git(repo["work"], "status", "--porcelain") == ""
+    assert len(_git(repo["work"], "worktree", "list", "--porcelain").split("worktree ")) == 2
+    logged = dict(line.split("=", 1) for line in gate_log.read_text().strip().splitlines())
+    assert logged["slice"] == "full"
+    assert " " in logged["tmpdir"]
+    assert " " in logged["cwd"]
+
+
+def test_gate_failure_exits_nonzero_and_leaves_no_record(repo):
+    record = _gate_record(repo["work"])
+    assert record.exists()
+    p = rel(repo, "gate", env={"GATE_OS": "Darwin", "GATE_EXIT": "2"})
+    assert p.returncode == 2
+    assert not record.exists()
+    assert len(_git(repo["work"], "worktree", "list", "--porcelain").split("worktree ")) == 2
+
+
+def test_gate_interrupt_removes_worktree_and_preserves_others(repo):
+    record = _gate_record(repo["work"])
+    record.unlink()
+    other_wt = repo["tmp"] / "other-wt"
+    _git(repo["work"], "worktree", "add", "-q", str(other_wt), "-b", "other-branch")
+    gate_log = repo["tmp"] / "gate.log"
+    e = dict(os.environ, GATE_OS="Darwin", GATE_SLEEP="30", GATE_LOG=str(gate_log))
+    proc = subprocess.Popen(
+        [os.environ.get("RELEASE_TEST_BASH", "bash"), SCRIPT, "gate"],
+        cwd=repo["work"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, text=True, env=e,
+    )
+    try:
+        for _ in range(100):
+            if gate_log.exists() and "cwd=" in gate_log.read_text():
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("gate_test.py did not start in time")
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode != 0
+    assert not record.exists()
+    wt_list = _git(repo["work"], "worktree", "list")
+    assert str(other_wt) in wt_list
+    assert other_wt.exists()
+    assert len(_git(repo["work"], "worktree", "list", "--porcelain").split("worktree ")) == 3
+
+
+@pytest.mark.parametrize("mode", ["missing", "stale"])
+def test_prepare_refuses_missing_or_stale_mac_gate(repo, mode):
+    record = _gate_record(repo["work"])
+    if mode == "missing":
+        record.unlink()
+    else:
+        record.write_text("0" * 40 + "\n")
+    for flag in ("--yes", "--dry-run"):
+        p = rel(repo, "prepare", "minor", "--notes", str(repo["notes"]), flag)
+        assert p.returncode == 1
+        assert "scripts/release.sh gate" in p.stderr
+
+
+def test_prepare_skip_mac_gate(repo):
+    record = _gate_record(repo["work"])
+    record.unlink()
+    pr_body = repo["tmp"] / "pr-body.md"
+    p = rel(repo, "prepare", "minor", "--notes", str(repo["notes"]),
+            "--skip-mac-gate", "hotfix for linux", "--yes",
+            env={"GH_PR_BODY": str(pr_body)})
+    assert p.returncode == 0, p.stderr
+    assert "hotfix for linux" in p.stdout
+    assert "hotfix for linux" in pr_body.read_text()
+
+
+@pytest.mark.parametrize("reason", ["", "   "])
+def test_prepare_skip_mac_gate_empty_refused(repo, reason):
+    _gate_record(repo["work"]).unlink()
+    p = rel(repo, "prepare", "minor", "--notes", str(repo["notes"]),
+            "--skip-mac-gate", reason, "--yes")
+    assert p.returncode == 1
+    assert "non-empty reason" in p.stderr
