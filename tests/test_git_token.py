@@ -283,6 +283,41 @@ def test_sync_with_token_and_author_pushes_a_commit_by_that_author(
     assert TOKEN not in out
 
 
+def test_token_sync_that_loses_a_push_race_retries_and_reports_clean_success(
+        tmp_path, server, monkeypatch):
+    root, base = server
+    origin, store = _http_store(tmp_path, root, base)
+    _write(store, "mine.md", "local\n")
+
+    real_git = ms._git
+    pushes = []
+
+    def racing_git(repo, *args, **kwargs):
+        if "push" in args:
+            pushes.append(args)
+            if len(pushes) == 1:
+                w = str(tmp_path / "writer")
+                _git(str(tmp_path), "clone", "-q", origin, w)
+                _identity(w)
+                _write(w, "other.md", "remote\n")
+                _git(w, "add", "-A")
+                _git(w, "commit", "-qm", "racer")
+                _git(w, "push", "-q", "origin", "HEAD")
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ms, "_git", racing_git)
+    monkeypatch.setattr(ms.time, "sleep", lambda _s: None)
+
+    res = ms.sync_store(store, "local save", token=TOKEN)
+
+    assert len(pushes) == 2
+    assert res["pushed"] is True
+    assert res["auth_failed"] is False
+    assert res["push_error"] is None
+    files = _git(origin, "ls-tree", "-r", "--name-only", "HEAD").split()
+    assert "mine.md" in files and "other.md" in files
+
+
 def test_sync_with_bad_token_commits_nothing_and_fails_on_one_line(
         tmp_path, server, monkeypatch, capsys):
     root, base = server
