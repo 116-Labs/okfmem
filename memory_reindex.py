@@ -874,6 +874,9 @@ def build_parser():
     p.add_argument("--budget-check", action="store_true", dest="budget_check",
                    help=f"pointer lines over the {POINTER_BUDGET_CHARS}-char "
                         "budget, across every index (advisory; exits 0)")
+    p.add_argument("--rebuild", action="store_true",
+                   help="rebuild all views/<repo>/MEMORY*.md from pages/ "
+                        "(no archiving, no commit, no network)")
     p.add_argument("--project", help="store project name")
     p.add_argument("--store", default=DEFAULT_STORE, help="store path")
     p.add_argument("--json", action="store_true", dest="as_json",
@@ -894,6 +897,26 @@ def main(argv=None):
     if argv and argv[0] == "reindex":
         argv = argv[1:]
     args = build_parser().parse_args(argv)
+
+    if args.rebuild:
+        store = os.path.abspath(os.path.expanduser(args.store))
+        views_dir = os.path.join(store, "views")
+        if not os.path.isdir(views_dir):
+            print(f"okfmem reindex: no views/ under {store}", file=sys.stderr)
+            return 2
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from memory_consolidate import _refresh_all_views
+        _refresh_all_views(store)
+        views = sorted(n for n in os.listdir(views_dir)
+                       if os.path.isdir(os.path.join(views_dir, n)))
+        if args.as_json:
+            print(json.dumps({"mode": "rebuild", "store": store,
+                              "views": views, "ok": True},
+                             indent=2, sort_keys=True))
+        else:
+            print(f"Rebuilt {len(views)} view(s) under {views_dir}.")
+        if not (args.report or args.verify or args.budget_check):
+            return 0
 
     try:
         mem_dir = resolve_target(args)

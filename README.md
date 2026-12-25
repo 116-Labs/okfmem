@@ -317,6 +317,7 @@ okfmem reindex --report          # where the auto-loaded bytes actually sit
 okfmem reindex --verify          # did that move break anything?  exit 1 if so
 okfmem reindex --verify --json   # same, machine-readable
 okfmem reindex --budget-check    # pointer lines over the per-line char budget
+okfmem reindex --rebuild         # rebuild views/* from pages/ (no archive/commit/network)
 ```
 
 **`--report`** leads with the only two files a harness auto-loads — `MEMORY.md` and `STATE.md` — measured against their byte ceiling, then breaks `MEMORY.md` down **per section**. That last number is the one that matters: a 18 KB index where a single flat block holds 83% of the bytes needs that *lane split out*, while the same 18 KB spread evenly needs its hooks tightened. Total file size can't tell those apart. Pages on disk are reported too and explicitly labelled non-context: several hundred pages and a few MB contribute exactly zero at session start, so page count is never by itself a reason to prune.

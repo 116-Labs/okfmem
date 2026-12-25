@@ -13,11 +13,12 @@ Usage:
   okfmem status                                  # alias for `init --status`
   okfmem graduate <slug> [--to PATH] [--dry-run] # promote a page into CLAUDE.md/
                                                  # AGENTS.md + archive the source — #10
-  okfmem reindex [--report|--verify|--budget-check] [DIR]
+  okfmem reindex [--report|--verify|--budget-check|--rebuild] [DIR]
                                                  # read-only: where the auto-loaded
                                                  # bytes sit, link integrity across
                                                  # every MEMORY*.md, and pointer
-                                                 # lines over the char budget — #54
+                                                 # lines over the char budget — #54;
+                                                 # --rebuild: recompile views/*
   okfmem find <term>... [--repo NAME] [--archive] [--json]
                                                  # read-only: rank pages by name,
                                                  # description, labels, then body

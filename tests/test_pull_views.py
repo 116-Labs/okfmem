@@ -29,7 +29,7 @@ def _seed_store(tmp_path):
     origin = _bare(tmp_path)
     store = _clone(origin, str(tmp_path / "store"))
     _commit(store, ".layout", "layout: labels\n")
-    _commit(store, ".gitignore", "views/\n")
+    _commit(store, ".gitignore", "views/\n.okfmem/\n")
     _commit(store, "registry.json",
             json.dumps({"map": {}, "overrides": {}, "aliases": {}}))
     _commit(store, "pages/first.md", _page("first", "repo:x"))
@@ -72,6 +72,7 @@ def test_pull_lists_a_newly_labelled_page_in_the_view(tmp_path, monkeypatch):
 
 def test_pull_that_changes_nothing_recompiles_no_view(tmp_path, monkeypatch):
     _, store = _seed_store(tmp_path)
+    _run_pull(store, monkeypatch)
     calls = []
     monkeypatch.setattr("memory_consolidate._refresh_all_views",
                         lambda path, **_kw: calls.append(path))
@@ -79,6 +80,63 @@ def test_pull_that_changes_nothing_recompiles_no_view(tmp_path, monkeypatch):
     _run_pull(store, monkeypatch)
 
     assert calls == []
+
+
+def test_pull_rebuilds_view_when_memory_md_changed_or_deleted(tmp_path, monkeypatch):
+    _, store = _seed_store(tmp_path)
+    _run_pull(store, monkeypatch)
+
+    view_md = Path(store, "views", "x", "MEMORY.md")
+    view_md.write_text("# Memory\n", encoding="utf-8")
+    _run_pull(store, monkeypatch)
+    assert "pages/first.md" in _view(store, "x")
+
+    view_md.unlink()
+    _run_pull(store, monkeypatch)
+    assert "pages/first.md" in _view(store, "x")
+
+
+def test_pull_rebuilds_views_when_engine_stamp_changes(tmp_path, monkeypatch):
+    _, store = _seed_store(tmp_path)
+    _run_pull(store, monkeypatch)
+
+    monkeypatch.setattr("memory_consolidate._engine_stamp",
+                        lambda: ("9.9.9", "deadbeef"))
+    _run_pull(store, monkeypatch)
+
+    state = json.loads(Path(store, ".okfmem", "views.json").read_text(encoding="utf-8"))
+    assert state["engine_version"] == "9.9.9"
+    assert state["engine_commit"] == "deadbeef"
+
+
+def test_pull_rebuilds_when_attached_store_moves_outside_okfmem(tmp_path, monkeypatch):
+    _, store = _seed_store(tmp_path)
+    att = str(tmp_path / "att")
+    _git(tmp_path, "init", "-q", att)
+    _git(att, "config", "user.email", "t@e.com")
+    _git(att, "config", "user.name", "t")
+    _commit(att, "pages/seed.md", _page("seed", "repo:other"))
+    reg = {"map": {}, "overrides": {}, "aliases": {},
+           "stores": [{"name": "att", "path": att}]}
+    Path(store, "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    _git(store, "commit", "-qam", "attach")
+    _git(store, "push", "-q")
+    _run_pull(store, monkeypatch)
+
+    _commit(att, "pages/outside.md", _page("outside", "repo:x"))
+    _run_pull(store, monkeypatch)
+
+    assert "stores/att/outside.md" in _view(store, "x")
+
+
+def test_no_views_skips_rebuild_even_when_view_out_of_date(tmp_path, monkeypatch):
+    _, store = _seed_store(tmp_path)
+    _run_pull(store, monkeypatch)
+
+    Path(store, "views", "x", "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
+    _run_pull(store, monkeypatch, "--no-views")
+
+    assert "pages/first.md" not in _view(store, "x")
 
 
 def test_pull_of_a_state_deletion_does_not_reseed_state(tmp_path, monkeypatch):

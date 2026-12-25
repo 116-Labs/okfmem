@@ -882,3 +882,68 @@ def test_verify_flags_unlabeled_pages_via_pages_root_fallback(tmp_path, capsys):
     assert str(unlabeled) in out
     assert "FAIL" in out
 
+
+def test_reindex_rebuild_lists_added_page_and_changes_no_tracked_file(tmp_path, capsys):
+    import subprocess
+    import memory_init as mi
+    store = tmp_path / "store"
+    store.mkdir()
+    subprocess.run(["git", "-C", str(store), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(store), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(store), "config", "user.name", "t"], check=True)
+    (store / ".layout").write_text("layout: labels\n", encoding="utf-8")
+    (store / ".gitignore").write_text("views/\n.okfmem/\n", encoding="utf-8")
+    (store / "registry.json").write_text(
+        json.dumps({"map": {}, "overrides": {}, "aliases": {}}), encoding="utf-8"
+    )
+    pages = store / "pages"
+    pages.mkdir()
+    (pages / "first.md").write_text(
+        "---\nname: first\nlabels: [repo:demo]\n---\n\nbody\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(store), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(store), "commit", "-qm", "seed"], check=True)
+
+    mi.compile_view(str(store), "demo")
+    (pages / "added.md").write_text(
+        "---\nname: added\nlabels: [repo:demo]\n---\n\nbody\n", encoding="utf-8"
+    )
+
+    assert mr.main(["--rebuild", "--store", str(store)]) == 0
+    assert "pages/added.md" in (store / "views" / "demo" / "MEMORY.md").read_text(encoding="utf-8")
+    status = subprocess.run(
+        ["git", "-C", str(store), "status", "--porcelain"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert status.strip() == "?? pages/added.md"
+
+
+def test_consolidate_no_commit_prints_uncommitted_count_and_rebuild_hint(tmp_path, capsys):
+    import subprocess
+    import memory_consolidate as mc
+    store = tmp_path / "store"
+    store.mkdir()
+    subprocess.run(["git", "-C", str(store), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(store), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(store), "config", "user.name", "t"], check=True)
+    (store / ".layout").write_text("layout: labels\n", encoding="utf-8")
+    (store / ".gitignore").write_text("views/\n.okfmem/\n", encoding="utf-8")
+    (store / "registry.json").write_text(
+        json.dumps({"map": {}, "overrides": {}, "aliases": {}}), encoding="utf-8"
+    )
+    pages = store / "pages"
+    pages.mkdir()
+    (pages / "stale.md").write_text(
+        "---\nname: stale\ndescription: old page\ntype: project\n"
+        "created: 2026-01-01\nlast_accessed: 2026-01-01\naccess_count: 0\n"
+        "labels: [repo:demo]\n---\n\nold\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(store), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(store), "commit", "-qm", "seed"], check=True)
+
+    mc.main(["--store", str(store), "--today", "2026-12-24", "--no-commit"])
+    out = capsys.readouterr().out
+    assert "uncommitted file" in out
+    assert "okfmem reindex --rebuild" in out
+
