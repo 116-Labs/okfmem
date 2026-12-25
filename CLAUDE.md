@@ -78,6 +78,7 @@ okfmem sync [-m "<msg>"]      # commit + pull-rebase + push the store (prompts o
 OKFMEM_GIT_TOKEN=<t> okfmem sync --author "bot <e>"  # caller token (env only, never on disk) + one-commit author; pull takes the token too
 okfmem reindex --report       # read-only: auto-loaded bytes vs ceiling + per-section breakdown
 okfmem reindex --verify       # read-only: link integrity across every MEMORY*.md; exits 1 on dangling/orphans/unlabeled
+okfmem reindex --rebuild      # rebuild views/* from pages/ (no archiving, commit, or network)
 okfmem inbox push <dir> --source NAME   # candidate pages -> refs/okfmem/inbox/<machine>/<id> on the store remote
 okfmem inbox pull             # list pending candidates
 okfmem inbox review           # accept, merge or drop each candidate (interactive)

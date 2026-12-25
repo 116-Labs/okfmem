@@ -332,21 +332,25 @@ def pull_attached(store, timeout=DEFAULT_TIMEOUT):
 
 
 def refresh_pulled_views(store, res, attached):
-    """Recompile views/* of every store a pull changed (#249). A home view also
-    lists attached stores' pages, so an attached pull refreshes it too. Writes
-    only under the git-ignored views/ (never seeds state/); never commits,
-    pushes or archives."""
-    changed = [a["path"] for a, r in attached if r.get("pulled")]
-    if not res.get("pulled") and not changed:
-        return
+    """Recompile views/* of every store a pull changed or whose views are out
+    of date (#249, #323). A home view also lists attached stores' pages, so an
+    attached pull or an out-of-date home record refreshes it too."""
     store = os.path.abspath(os.path.expanduser(store))
+    changed = [a["path"] for a, r in attached if r.get("pulled")]
     try:
         engine = os.path.dirname(os.path.realpath(__file__))
         if engine not in sys.path:
             sys.path.insert(0, engine)
-        from memory_consolidate import _refresh_all_views
+        from memory_consolidate import _refresh_all_views, views_need_refresh
 
-        for path in dict.fromkeys([store, *changed]):
+        targets = []
+        if res.get("pulled") or changed or views_need_refresh(store):
+            targets.append(store)
+        for a, r in attached:
+            apath = a["path"]
+            if r.get("pulled") or views_need_refresh(apath):
+                targets.append(apath)
+        for path in dict.fromkeys(targets):
             _refresh_all_views(path)
     except Exception:
         pass  # fail-open: a view refresh never fails a pull

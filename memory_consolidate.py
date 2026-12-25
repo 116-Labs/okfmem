@@ -32,6 +32,7 @@ pure age (no LRU reinforcement), which is still correct.
 """
 import argparse
 import glob
+import hashlib
 import json
 import math
 import os
@@ -164,18 +165,144 @@ def _view_context(store, reg, name):
     return _resolve_overrides(reg, None, name, None, [])
 
 
+def _views_state_path(store):
+    return os.path.join(store, ".okfmem", "views.json")
+
+
+def _clean_git_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def _git_head(path):
+    """Return `HEAD` SHA for a git repo at `path`, else empty string."""
+    if not path or not os.path.isdir(path):
+        return ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", path, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10, env=_clean_git_env(),
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _engine_stamp():
+    """Return (version, commit) for the running okfmem engine."""
+    engine = os.path.dirname(os.path.realpath(__file__))
+    try:
+        with open(os.path.join(engine, "VERSION"), encoding="utf-8") as f:
+            version = f.read().strip()
+    except OSError:
+        version = ""
+    commit = ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", engine, "rev-parse", "--show-toplevel", "HEAD"],
+            capture_output=True, text=True, timeout=10, env=_clean_git_env(),
+        )
+        lines = r.stdout.splitlines()
+        root = os.path.normcase(os.path.realpath(lines[0])) if lines else ""
+        if r.returncode == 0 and len(lines) == 2 and root == os.path.normcase(engine):
+            commit = lines[1].strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return version, commit
+
+
+def _file_sha256(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _current_views_state(store, reg=None):
+    """Snapshot of store HEAD, attached store HEADs, engine stamp, and view hashes."""
+    from memory_init import _load_registry, attached_stores
+
+    if reg is None:
+        reg = _load_registry(os.path.join(store, "registry.json"))
+    version, commit = _engine_stamp()
+    views_dir = os.path.join(store, "views")
+    views = {}
+    if os.path.isdir(views_dir):
+        for name in sorted(os.listdir(views_dir)):
+            if os.path.isdir(os.path.join(views_dir, name)):
+                views[name] = _file_sha256(os.path.join(views_dir, name, "MEMORY.md"))
+    attached = {a["name"]: _git_head(a["path"]) for a in attached_stores(store, reg)}
+    return {
+        "head": _git_head(store),
+        "engine_version": version,
+        "engine_commit": commit,
+        "attached": attached,
+        "views": views,
+    }
+
+
+def _exclude_views_state(store):
+    if not os.path.exists(os.path.join(store, ".git")):
+        return
+    git = ["git", "-C", store]
+    kwargs = {"capture_output": True, "text": True, "timeout": 10, "env": _clean_git_env()}
+    record = [".okfmem/views.json"]
+    ignored = subprocess.run(git + ["check-ignore", "--"] + record, **kwargs)
+    if ignored.returncode == 0:
+        return
+    if ignored.returncode != 1:
+        ignored.check_returncode()
+    exclude = subprocess.run(git + ["rev-parse", "--git-path", "info/exclude"],
+                             check=True, **kwargs).stdout.rstrip("\n")
+    exclude = os.path.join(store, exclude)
+    os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    # Keep the per-machine record out of sync without changing tracked files.
+    rule = b"/.okfmem/views.json"
+    with open(exclude, "a+b") as f:
+        f.seek(0)
+        if rule not in f.read().splitlines():
+            f.write(b"\n" + rule + b"\n")
+    if subprocess.run(git + ["check-ignore", "--"] + record, **kwargs).returncode != 0:
+        raise OSError(".okfmem/views.json must be untracked and ignored")
+
+
+def _write_views_state(store, reg=None):
+    _exclude_views_state(store)
+    path = _views_state_path(store)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = json.dumps(_current_views_state(store, reg=reg), indent=2, sort_keys=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(data + "\n")
+
+
+def views_need_refresh(store):
+    """True when views/ exists and .okfmem/views.json is missing or stale (#323)."""
+    if not os.path.isdir(os.path.join(store, "views")):
+        return False
+    try:
+        with open(_views_state_path(store), encoding="utf-8") as f:
+            recorded = json.load(f)
+    except (OSError, ValueError):
+        return True
+    if not isinstance(recorded, dict):
+        return True
+    try:
+        return recorded != _current_views_state(store)
+    except Exception:
+        return True
+
+
 def _refresh_all_views(store, skip=None):
-    """Recompile every views/* dir except `skip`, the cwd's view already
-    compiled: consolidate archives and relabels pages store-wide, so a view
-    for a repo other than the cwd's goes stale (#142)."""
+    """Return view names, per-view failures and any setup or record error."""
     views_dir = os.path.join(store, "views")
     try:
         from memory_init import _load_registry, _resolve_aliases, compile_view
         names = sorted(n for n in os.listdir(views_dir)
                        if os.path.isdir(os.path.join(views_dir, n)))
         reg = _load_registry(os.path.join(store, "registry.json"))
-    except Exception:
-        return
+    except Exception as exc:
+        return [], {}, f"Could not load views or registry: {exc}"
+    failed = {}
     for name in names:
         if name == skip:
             continue
@@ -183,8 +310,14 @@ def _refresh_all_views(store, skip=None):
             org, stack = _view_context(store, reg, name)
             compile_view(store, name, org=org, stack=stack,
                          aliases=_resolve_aliases(reg, name), reg=reg)
-        except Exception:
-            continue
+        except Exception as exc:
+            failed[name] = str(exc)
+    if not failed:
+        try:
+            _write_views_state(store, reg=reg)
+        except Exception as exc:
+            return names, failed, f"Could not write .okfmem/views.json: {exc}"
+    return names, failed, None
 
 
 def load_transcript(args, payload):
@@ -741,6 +874,18 @@ def store_layout_migrated(store):
     return has_layout_marker(store)
 
 
+def _uncommitted_count(store):
+    try:
+        out = subprocess.run(["git", "-C", store, "status", "--porcelain",
+                              "--untracked-files=all"],
+                             capture_output=True, text=True, timeout=30)
+        if out.returncode != 0:
+            return None
+        return len([ln for ln in out.stdout.splitlines() if ln.strip()])
+    except Exception:
+        return None
+
+
 def git_clean(store):
     try:
         out = subprocess.run(["git", "-C", store, "status", "--porcelain"],
@@ -869,7 +1014,13 @@ def main(argv=None):
     if args.dry_run:
         return
     if args.no_commit:
-        print("  (--no-commit: not committing)")
+        n_dirty = _uncommitted_count(store)
+        if n_dirty:
+            print(f"  (--no-commit: not committing; {n_dirty} uncommitted file(s) left in store; "
+                  "use `okfmem reindex --rebuild` to rebuild views alone)")
+        else:
+            print("  (--no-commit: not committing; use `okfmem reindex --rebuild` "
+                  "to rebuild views alone)")
         return
     if not to_archive and not all_bumps:
         print("  nothing changed; no commit.")

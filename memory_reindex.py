@@ -2,12 +2,12 @@
 """okfmem reindex -- deterministic reindex engine for a memory store project
 (issue #54).
 
-Three read-only modes, no writes to the store (rung 1 on the confirmation
-ladder -- see CLAUDE.md "Confirmation discipline"):
+Three read-only modes and one rebuild mode:
 
   okfmem reindex --report [TARGET]        # where the auto-loaded bytes sit
   okfmem reindex --verify [TARGET]        # link integrity across MEMORY*.md
   okfmem reindex --budget-check [TARGET]  # pointer lines over the char budget
+  okfmem reindex --rebuild                # write ignored views/ and .okfmem/views.json
 
 `--report` leads with the only two files that reach the model at session start
 (`MEMORY.md` and `STATE.md`) measured against their byte ceiling, then breaks
@@ -863,8 +863,9 @@ def render_budget(data):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="okfmem reindex",
-        description="Read-only reindex engine: byte report + link-integrity "
-                    "verification across every MEMORY*.md.")
+        description="Report, verify and check budgets for memory indexes in "
+                    "read-only modes. --rebuild writes ignored views/ and "
+                    ".okfmem/views.json.")
     p.add_argument("target", nargs="?", metavar="TARGET",
                    help="memory dir (default: <store>/projects/<project>)")
     p.add_argument("--report", action="store_true",
@@ -874,6 +875,9 @@ def build_parser():
     p.add_argument("--budget-check", action="store_true", dest="budget_check",
                    help=f"pointer lines over the {POINTER_BUDGET_CHARS}-char "
                         "budget, across every index (advisory; exits 0)")
+    p.add_argument("--rebuild", action="store_true",
+                   help="rebuild all views/<repo>/MEMORY*.md from pages/ "
+                        "(no archiving, no commit, no network)")
     p.add_argument("--project", help="store project name")
     p.add_argument("--store", default=DEFAULT_STORE, help="store path")
     p.add_argument("--json", action="store_true", dest="as_json",
@@ -894,6 +898,36 @@ def main(argv=None):
     if argv and argv[0] == "reindex":
         argv = argv[1:]
     args = build_parser().parse_args(argv)
+
+    if args.rebuild:
+        store = os.path.abspath(os.path.expanduser(args.store))
+        views_dir = os.path.join(store, "views")
+        if not os.path.isdir(views_dir):
+            print(f"okfmem reindex: no views/ under {store}", file=sys.stderr)
+            return 2
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from memory_consolidate import _refresh_all_views
+        views, failed, error = _refresh_all_views(store)
+        ok = not (failed or error)
+        if args.as_json:
+            result = {"mode": "rebuild", "store": store, "views": views, "ok": ok}
+            if failed:
+                result["failed"] = failed
+            if error:
+                result["error"] = error
+            print(json.dumps(result, indent=2, sort_keys=True))
+        elif not ok:
+            if error:
+                print(f"okfmem reindex: {error}", file=sys.stderr)
+            for name, detail in failed.items():
+                print(f"okfmem reindex: could not rebuild {name}: {detail}",
+                      file=sys.stderr)
+        else:
+            print(f"Rebuilt {len(views)} view(s) under {views_dir}.")
+        if not ok:
+            return 1
+        if not (args.report or args.verify or args.budget_check):
+            return 0
 
     try:
         mem_dir = resolve_target(args)
