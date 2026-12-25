@@ -71,6 +71,7 @@ which routes to the `memory_*.py` modules.
 
 ```bash
 okfmem status                 # store + per-project page/archive counts, sync + hook health
+okfmem doctor [--fix] [--json]  # read-only store/views/links check; --fix repairs what is safe (exits 0/1/2)
 okfmem backfill  --dry-run    # stamp decay frontmatter on existing pages
 okfmem init      --dry-run    # per-repo memory link + pointers + registry wiring
 okfmem consolidate --dry-run  # decay + archive stale pages + push

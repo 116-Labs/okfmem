@@ -287,6 +287,31 @@ okfmem find keychain --repo gaal
 okfmem find linkedin gateway --archive
 ```
 
+### 4b. Health Check and Safe Repair (`okfmem doctor`)
+Checks a machine's memory store, views, links, and engine in one read-only pass, printing one line per check and exiting `0` when nothing fails, `1` when any check fails, or `2` when the command cannot run.
+
+```bash
+okfmem doctor                 # read-only check; changes nothing in the store, views or .git
+okfmem doctor --fix           # apply safe repairs and re-run all checks
+okfmem doctor --json          # JSON list of {id, status, detail, fix} for tools
+```
+
+| Check | Fails or warns when | `--fix` |
+|---|---|---|
+| `store` | the store is not a git repo, or has no pages | none |
+| `remote` | no remote (warn), or no upstream tracking branch | sets upstream when the remote has the same branch and shared history |
+| `git-state` | stale git locks (>1h) or an abandoned rebase | clears them as `okfmem pull` does |
+| `fresh` | the last successful pull is over 24 hours old | pulls |
+| `unpushed` | commits have remained unpushed for over 24 hours (warn) | none |
+| `objects` | `git fsck --connectivity-only` reports missing or broken objects | none |
+| `views` | a view is out of date or its links are broken | rebuilds the views |
+| `labels` | a durable page has no usable label (warn) | none |
+| `attached` | an attached store is not cloned, or its pull failed | pulls cloned attached stores |
+| `link` | the current repo is not linked | none; names `okfmem init` |
+| `engine` | the engine clone is behind its upstream or has not fetched for over 24 hours (warn) | none; names `okfmem update` or `okfmem update --check` |
+
+`--fix` never deletes a page, pushes, or replaces a store — a store with missing git objects is left untouched so a human can inspect it first.
+
 ### 5. Session Search (`okfmem search`)
 An opt-in plugin that builds a local SQLite FTS5 index over your agent's past conversation transcripts (e.g., Claude Code or Antigravity logs). This allows your agent to perform deep full-text searches across historical sessions to recover details not currently in `MEMORY.md`. The `.db` is purely a derived local cache—gitignored and rebuildable anytime via `okfmem index`.
 

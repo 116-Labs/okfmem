@@ -11,6 +11,8 @@ Usage:
                                                  # both honour $OKFMEM_GIT_TOKEN[_<NAME>] — #140
   okfmem update      [--check] [--store PATH]    # git pull the engine + re-run init
   okfmem status                                  # alias for `init --status`
+  okfmem doctor      [--fix] [--json] [--store PATH]
+                                                 # check store, views & links; --fix repairs what is safe — #325
   okfmem graduate <slug> [--to PATH] [--dry-run] # promote a page into CLAUDE.md/
                                                  # AGENTS.md + archive the source — #10
   okfmem reindex [--report|--verify|--budget-check|--rebuild] [DIR]
@@ -87,7 +89,8 @@ MODULES = {"backfill": "memory_backfill.py", "init": "memory_init.py",
            "inbox": "memory_inbox.py", "migrate-to-labels": "memory_migrate.py",
            "state": "memory_state.py", "find": "memory_find.py",
            "store": "memory_store.py", "export": "memory_export.py",
-           "capture": "memory_capture.py", "relabel": "memory_relabel.py"}
+           "capture": "memory_capture.py", "relabel": "memory_relabel.py",
+           "doctor": "memory_doctor.py"}
 # Opt-in plugin commands -> plugins/<file>. Loaded ONLY if the file is present,
 # so core install stays harness-agnostic. Several commands may share one plugin.
 PLUGINS = {"index": "memory_search.py", "search": "memory_search.py",
