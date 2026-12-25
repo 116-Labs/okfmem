@@ -124,20 +124,21 @@ instead of showing them — no state is changed.
 The engine is a git clone, so updating it is one command — same on every OS:
 
 ```bash
-okfmem update          # git pull --ff-only the engine, then re-run init
-okfmem update --check  # report whether a newer version exists; change nothing
+okfmem update          # fast-forward to the latest release tag, then re-run init
+okfmem update --check  # report whether a newer release exists; change nothing
+okfmem update --main   # fast-forward to origin/main instead of a release tag
 ```
 
-`okfmem status` also prints a passive nudge when your clone is behind (checked at
-most once a day, and never over a pipe or from the Stop hook). Updates are
-fast-forward only: if you've made local engine commits that diverge from origin,
-the pull refuses rather than clobbering them. Save them on a branch and move the
-default branch back to origin (`reset --keep` refuses to drop uncommitted edits),
-then update again:
+`okfmem status` also prints a passive nudge when a newer release tag is
+available (checked at most once a day, and never over a pipe or from the Stop
+hook). Updates are fast-forward only: if you've made local engine commits that
+diverge from the target, the merge refuses rather than clobbering them. Save
+them on a branch and move the default branch back to the target (`reset --keep`
+refuses to drop uncommitted edits), then update again:
 
 ```bash
 git -C "<engine>" branch local-engine-work-<short-sha>
-git -C "<engine>" reset --keep origin/main
+git -C "<engine>" reset --keep <tag>
 okfmem update
 ```
 
@@ -308,7 +309,7 @@ okfmem doctor --json          # JSON list of {id, status, detail, fix} for tools
 | `labels` | a durable page has no usable label (warn) | none |
 | `attached` | an attached store is not cloned, or its pull failed | pulls cloned attached stores |
 | `link` | the current repo is not linked | none; names `okfmem init` |
-| `engine` | the engine clone is behind its upstream or has not fetched for over 24 hours (warn) | none; names `okfmem update` or `okfmem update --check` |
+| `engine` | the engine clone is behind the latest release tag or has not fetched for over 24 hours (warn) | none; names `okfmem update` or `okfmem update --check` |
 
 `--fix` never deletes a page, pushes, or replaces a store — a store with missing git objects is left untouched so a human can inspect it first.
 

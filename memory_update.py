@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""okfmem — engine self-update (git pull + re-run init).
+"""okfmem — engine self-update (latest release tag + re-run init).
 
-The engine is a git clone. Updating it is `git pull --ff-only` in that clone,
-followed by re-running `init` so any new or changed skills relink and the managed
-pointer blocks refresh. install.sh / install.ps1 bootstrap the first time;
-`okfmem update` is every time after.
+The engine is a git clone on its default branch. Updating it fetches tags from
+origin and fast-forwards to the highest `vX.Y.Z` release tag on
+`origin/<default>`, then re-runs `init` so any new or changed skills relink and
+the managed pointer blocks refresh. install.sh / install.ps1 bootstrap the first
+time; `okfmem update` is every time after.
 
-  okfmem update            # fast-forward the engine, then re-run init
-  okfmem update --check    # report whether a newer version exists; change nothing
+  okfmem update            # fast-forward to latest release tag, then re-run init
+  okfmem update --check    # report whether a newer release exists; change nothing
+  okfmem update --main     # fast-forward to origin/<default> instead of a tag
 
 Fast-forward only: if you have committed local engine changes that diverge from
-origin, the pull refuses rather than clobbering them. Save them on a branch and
-move the default branch back to origin, then update again:
+the target, the merge refuses rather than clobbering them. Save them on a branch
+and move the default branch back to the target, then update again:
 
   git -C "<ENGINE>" branch local-engine-work-<short-sha>
-  git -C "<ENGINE>" reset --keep origin/<default>
+  git -C "<ENGINE>" reset --keep <target>
   okfmem update
 
 A dirty working tree is likewise refused up front, before anything is fetched.
@@ -24,6 +26,7 @@ to the init step, which resolves it the same way every other subcommand does.
 """
 import argparse
 import os
+import re
 import subprocess
 import sys
 
@@ -31,6 +34,7 @@ import sys
 # engine dir so git operates on the clone, not on ~/.local/bin.
 ENGINE = os.path.dirname(os.path.realpath(__file__))
 KEEP_BRANCH_PREFIX = "local-engine-work-"
+_RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 
 def _git(*args, check=False):
@@ -73,14 +77,36 @@ def _engine_branch_state():
     return (branch or None), default
 
 
-def _keep_and_reset_hint(target):
+def _latest_release(default=None):
+    """Highest vX.Y.Z tag on origin/<default> (local refs only), or None."""
+    if default is None:
+        _, default = _engine_branch_state()
+    r = _git("tag", "--merged", f"origin/{default}")
+    if r.returncode != 0:
+        return None
+    best = None
+    best_ver = None
+    for line in r.stdout.splitlines():
+        tag = line.strip()
+        m = _RELEASE_TAG_RE.match(tag)
+        if not m:
+            continue
+        ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if best_ver is None or ver > best_ver:
+            best_ver = ver
+            best = tag
+    return best
+
+
+def _keep_and_reset_hint(target, use_main=False):
     # Stash skips commits and update refuses other branches: reset the default (#174).
     # The sha suffix avoids a name clash failing `branch` while a pasted `reset` runs.
+    cmd = "okfmem update --main" if use_main else "okfmem update"
     return (f"  to keep those commits and update, save them on a branch, then move this\n"
             f"  branch back to {target}:\n"
             f'    git -C "{ENGINE}" branch {KEEP_BRANCH_PREFIX}{_short()}\n'
             f'    git -C "{ENGINE}" reset --keep {target}\n'
-            f"    okfmem update")
+            f"    {cmd}")
 
 
 def _engine_version():
@@ -91,38 +117,53 @@ def _engine_version():
         return "unknown"
 
 
-def cmd_check():
-    """Report behind/ahead relative to upstream. Fetches, changes nothing."""
+def cmd_check(use_main=False):
+    """Report behind/ahead relative to release tag (or upstream with --main)."""
     branch, default = _engine_branch_state()
     if branch != default:
         print(f"note: engine checkout is on '{branch or 'a detached HEAD'}', "
               f"not '{default}'; okfmem update will refuse until you switch")
-    up = _upstream()
-    if not up:
-        print("cannot check: current branch has no upstream tracking branch")
-        sys.exit(1)
-    fetch = _git("fetch", "--quiet")
-    if fetch.returncode != 0:
-        print(f"error: git fetch failed:\n{fetch.stderr.strip()}", file=sys.stderr)
-        sys.exit(1)
-    behind = _git("rev-list", "--count", f"HEAD..{up}").stdout.strip() or "0"
-    ahead = _git("rev-list", "--count", f"{up}..HEAD").stdout.strip() or "0"
+    if use_main:
+        up = _upstream()
+        if not up:
+            print("cannot check: current branch has no upstream tracking branch")
+            sys.exit(1)
+        fetch = _git("fetch", "--quiet")
+        if fetch.returncode != 0:
+            print(f"error: git fetch failed:\n{fetch.stderr.strip()}", file=sys.stderr)
+            sys.exit(1)
+        target = up
+    else:
+        fetch = _git("fetch", "--quiet", "--tags", "origin")
+        if fetch.returncode != 0:
+            print(f"error: git fetch failed:\n{fetch.stderr.strip()}", file=sys.stderr)
+            sys.exit(1)
+        target = _latest_release(default)
+        if not target:
+            print(
+                f"error: no release tag (vX.Y.Z) found on origin/{default}; "
+                f"run `okfmem update --check --main` to check {default}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    behind = _count(f"HEAD..{target}")
+    ahead = _count(f"{target}..HEAD")
     if behind == "0" and ahead == "0":
-        print(f"up to date ({_short()}, tracking {up})")
+        print(f"up to date ({_short()}, tracking {target})")
     elif behind != "0":
-        print(f"update available: {behind} commit(s) behind {up} "
-              f"(local {_short()} -> {_short(up)})")
+        print(f"update available: {behind} commit(s) behind {target} "
+              f"(local {_short()} -> {_short(target)})")
         if ahead != "0":
-            print(f"  note: also {ahead} local commit(s) ahead — the pull will "
+            print(f"  note: also {ahead} local commit(s) ahead — the update will "
                   f"refuse (diverged history)")
             if branch == default:
-                print(_keep_and_reset_hint(up))
-        print("  run: okfmem update")
+                print(_keep_and_reset_hint(target, use_main=use_main))
+        print("  run: okfmem update" + (" --main" if use_main else ""))
     else:
-        print(f"ahead of {up} by {ahead} commit(s); nothing to pull")
+        print(f"ahead of {target} by {ahead} commit(s); nothing to update")
 
 
-def cmd_update(store_args, yes=False):
+def cmd_update(store_args, yes=False, use_main=False):
     """Fast-forward the engine, then re-run init. Exits with init's code."""
     # Only the default branch is updated: pulling a feature branch's upstream
     # would leave the engine off the default branch while reporting success.
@@ -150,20 +191,47 @@ def cmd_update(store_args, yes=False):
         sys.exit(1)
 
     before = _short()
-    pull = _git("pull", "--ff-only")
-    sys.stdout.write(pull.stdout)
-    if pull.returncode != 0:
-        print(pull.stderr.strip(), file=sys.stderr)
-        print("error: fast-forward pull failed (diverged history or no upstream).",
-              file=sys.stderr)
-        target = f"origin/{default}"
-        ahead, behind = _count(f"{target}..HEAD"), _count(f"HEAD..{target}")
-        # Only a diverged branch is unblocked by the reset; an ahead-only pull failed elsewhere.
-        if ahead != "0" and behind != "0":
-            print(f"  '{default}' has {ahead} local commit(s) not on {target}.",
+    if use_main:
+        pull = _git("pull", "--ff-only")
+        sys.stdout.write(pull.stdout)
+        if pull.returncode != 0:
+            print(pull.stderr.strip(), file=sys.stderr)
+            print("error: fast-forward pull failed (diverged history or no upstream).",
                   file=sys.stderr)
-            print(_keep_and_reset_hint(target), file=sys.stderr)
-        sys.exit(1)
+            target = f"origin/{default}"
+            ahead, behind = _count(f"{target}..HEAD"), _count(f"HEAD..{target}")
+            # Only a diverged branch is unblocked by the reset; an ahead-only pull failed elsewhere.
+            if ahead != "0" and behind != "0":
+                print(f"  '{default}' has {ahead} local commit(s) not on {target}.",
+                      file=sys.stderr)
+                print(_keep_and_reset_hint(target, use_main=True), file=sys.stderr)
+            sys.exit(1)
+    else:
+        fetch = _git("fetch", "--tags", "origin")
+        if fetch.returncode != 0:
+            print(fetch.stderr.strip(), file=sys.stderr)
+            print("error: git fetch --tags origin failed.", file=sys.stderr)
+            sys.exit(1)
+        tag = _latest_release(default)
+        if not tag:
+            print(
+                f"error: no release tag (vX.Y.Z) found on origin/{default}.\n"
+                f"  To update from {default} instead, run: okfmem update --main",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        merge = _git("merge", "--ff-only", tag)
+        sys.stdout.write(merge.stdout)
+        if merge.returncode != 0:
+            print(merge.stderr.strip(), file=sys.stderr)
+            print("error: fast-forward update failed (diverged history or missing ref).",
+                  file=sys.stderr)
+            ahead, behind = _count(f"{tag}..HEAD"), _count(f"HEAD..{tag}")
+            if ahead != "0" and behind != "0":
+                print(f"  '{default}' has {ahead} local commit(s) not on {tag}.",
+                      file=sys.stderr)
+                print(_keep_and_reset_hint(tag), file=sys.stderr)
+            sys.exit(1)
     after = _short()
 
     if before == after:
@@ -192,7 +260,9 @@ def cmd_update(store_args, yes=False):
 def main():
     ap = argparse.ArgumentParser(prog="okfmem update")
     ap.add_argument("--check", action="store_true",
-                    help="report whether a newer version exists; change nothing")
+                    help="report whether a newer release exists; change nothing")
+    ap.add_argument("--main", action="store_true",
+                    help="target origin/<default> instead of the latest release tag")
     ap.add_argument("--yes", action="store_true",
                     help="pass consent to the init step for non-interactive updates")
     ap.add_argument("--store", help="store path, forwarded to the init step "
@@ -201,10 +271,10 @@ def main():
 
     _ensure_git_repo()
     if args.check:
-        cmd_check()
+        cmd_check(use_main=args.main)
     else:
         store_args = ["--store", args.store] if args.store else []
-        cmd_update(store_args, yes=args.yes)
+        cmd_update(store_args, yes=args.yes, use_main=args.main)
 
 
 if __name__ == "__main__":
