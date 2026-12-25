@@ -559,10 +559,12 @@ def split_store(source, projects, dest, *, delete_source=False, dry_run=False,
     if missing:
         return _err(f"no pages, state or registry entry for project(s): {', '.join(missing)}")
     actions = plan_import(source, dest, selected)
-    part = partition_registry(source_reg, projects)
+    part = partition_registry(lookup_reg, projects)
+    local_roots = {root: project for root, project in part["map"].items() if root in source_local}
+    for root in local_roots:
+        del part["map"][root]
     reg_merged, reg_conflicts = merge_registry(dest_reg, part)
     shared_note = _registry_note(dest_reg, reg_merged, reg_conflicts, not fresh and bool(dest_reg))
-    local_roots = partition_registry({"map": source_local}, projects)["map"]
     local_add, _ = _new_local_roots(local_roots, dest, dest_reg if not fresh else {})
     reg_note = shared_note
     if local_add:

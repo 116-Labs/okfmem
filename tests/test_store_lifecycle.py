@@ -487,6 +487,33 @@ def test_split_carries_local_only_roots_into_the_destination_local_registry(tmp_
     assert ".okfmem" not in _git(dest, "ls-files")
 
 
+def test_split_preserves_shared_overrides_keyed_by_selected_local_roots(tmp_path):
+    alpha_root = "/work/alpha-checkout"
+    beta_root = "/work/beta-checkout"
+    source = make_store(tmp_path / "src", {}, registry={
+        "map": {},
+        "overrides": {
+            alpha_root: {"org": "acme"},
+            beta_root: {"org": "other"},
+            "org": {alpha_root: "acme", beta_root: "other"},
+            "stack": {alpha_root: ["python"], beta_root: ["go"]},
+        },
+    })
+    _write_local_roots(source, {alpha_root: "alpha", beta_root: "beta"})
+    dest = tmp_path / "work-store"
+
+    assert _split(source, ["alpha"], dest) == 0
+
+    shared = json.loads(_read(dest, "registry.json"))
+    assert shared["overrides"] == {
+        alpha_root: {"org": "acme"},
+        "org": {alpha_root: "acme"},
+        "stack": {alpha_root: ["python"]},
+    }
+    assert shared["map"] == {}
+    assert _local_map(dest) == {alpha_root: "alpha"}
+
+
 def test_split_finds_a_project_registered_only_in_the_local_registry(tmp_path):
     source = make_store(tmp_path / "src", {
         "pages/alpha-one.md": _page("alpha-one", "alpha"),
