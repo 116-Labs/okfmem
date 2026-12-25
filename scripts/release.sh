@@ -2,7 +2,7 @@
 # release.sh — cut an okfmem release the same way every time (maintainer tool).
 #
 #   scripts/release.sh status
-#   scripts/release.sh gate
+#   scripts/release.sh gate [--dry-run]
 #   scripts/release.sh prepare <X.Y.Z|major|minor|patch> --notes FILE [--title TEXT] [--skip-mac-gate REASON] [--yes] [--dry-run]
 #   scripts/release.sh publish <X.Y.Z> --notes FILE [--yes] [--dry-run]
 #
@@ -203,10 +203,19 @@ cmd_gate() {
   os=$(uname -s)
   [ "$os" = Darwin ] || die "gate must run on macOS (got $os)"
 
-  git fetch -q "$REMOTE" main
-  local sha record base_tmp tmp_root wt gate_tmp child rc
-  sha=$(git rev-parse "$REMOTE/main")
+  local record
   record=$(mac_gate_record)
+  if [ "$DRY" = 1 ]; then
+    echo "+ git fetch -q $REMOTE main"
+    echo "+ git worktree add -q --detach <tmp>/worktree <$REMOTE/main>"
+    echo "+ OKFMEM_TEST_SLICE=full python3 scripts/gate_test.py"
+    echo "+ printf '%s\\n' <sha> > $record"
+    return 0
+  fi
+
+  git fetch -q "$REMOTE" main
+  local sha base_tmp tmp_root wt gate_tmp child rc
+  sha=$(git rev-parse "$REMOTE/main")
 
   base_tmp=${TMPDIR:-/tmp}
   base_tmp=${base_tmp%/}
@@ -329,14 +338,16 @@ cmd_prepare() {
     prompt="Push $branch and open the release PR on $slug (macOS gate skipped: $SKIP_MAC_REASON)?"
     base_tmp=${TMPDIR:-/tmp}
     base_tmp=${base_tmp%/}
-    tmp_body="$base_tmp/okfmem-pr-body-v$new.md"
-    pr_body="$tmp_body"
     if [ "$DRY" = 0 ]; then
+      tmp_body=$(mktemp "$base_tmp/okfmem-pr-body-v$new.XXXXXX")
       {
         cat "$NOTES"
         printf '\n\n**macOS gate skipped:** %s\n' "$SKIP_MAC_REASON"
       } > "$tmp_body"
+    else
+      tmp_body="$base_tmp/okfmem-pr-body-v$new.XXXXXX"
     fi
+    pr_body="$tmp_body"
   fi
   if confirm "$prompt"; then
     run git push -q -u "$REMOTE" "$branch"

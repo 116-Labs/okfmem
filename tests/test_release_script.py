@@ -5,11 +5,13 @@ on PATH, so nothing reaches GitHub. The fake logs every call and answers the
 check-runs query with $GH_CI.
 """
 import os
+import re
 import shutil
 import signal
 import stat
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -424,6 +426,20 @@ def test_prepare_skip_mac_gate(repo):
     assert "hotfix for linux" in pr_body.read_text()
 
 
+def test_gate_dry_run_prints_steps_and_preserves_record(repo):
+    record = _gate_record(repo["work"])
+    original_record = record.read_text()
+    gate_log = repo["tmp"] / "gate.log"
+    p = rel(repo, "gate", "--dry-run",
+            env={"GATE_OS": "Darwin", "GATE_LOG": str(gate_log)})
+    assert p.returncode == 0, p.stderr
+    assert "git fetch" in p.stdout
+    assert "git worktree add" in p.stdout
+    assert "scripts/gate_test.py" in p.stdout
+    assert not gate_log.exists()
+    assert record.read_text() == original_record
+
+
 def test_prepare_skip_mac_gate_dry_run_and_hand_finish_use_combined_body(repo):
     record = _gate_record(repo["work"])
     record.unlink()
@@ -431,16 +447,24 @@ def test_prepare_skip_mac_gate_dry_run_and_hand_finish_use_combined_body(repo):
               "--skip-mac-gate", "hotfix for linux", "--dry-run",
               env={"TMPDIR": str(repo["tmp"])})
     assert dry.returncode == 0, dry.stderr
-    expected_body = repo["tmp"] / "okfmem-pr-body-v0.3.0.md"
-    assert f"--body-file {expected_body}" in dry.stdout
-    assert not expected_body.exists()
+    dry_match = re.search(r"--body-file (\S+)", dry.stdout)
+    assert dry_match, dry.stdout
+    dry_body = Path(dry_match.group(1))
+    assert dry_body.parent == repo["tmp"]
+    assert dry_body.name.startswith("okfmem-pr-body-v0.3.0.")
+    assert not dry_body.exists()
 
     hand = rel(repo, "prepare", "minor", "--notes", str(repo["notes"]),
                "--skip-mac-gate", "hotfix for linux",
                env={"TMPDIR": str(repo["tmp"])})
     assert hand.returncode == 0, hand.stderr
-    assert f"--body-file {expected_body}" in hand.stdout
-    assert "hotfix for linux" in expected_body.read_text()
+    hand_match = re.search(r"--body-file (\S+)", hand.stdout)
+    assert hand_match, hand.stdout
+    hand_body = Path(hand_match.group(1))
+    assert hand_body.parent == repo["tmp"]
+    assert hand_body.name.startswith("okfmem-pr-body-v0.3.0.")
+    assert hand_body != dry_body
+    assert "hotfix for linux" in hand_body.read_text()
 
 
 @pytest.mark.parametrize("reason", ["", "   "])
