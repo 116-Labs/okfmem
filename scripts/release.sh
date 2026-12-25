@@ -217,7 +217,7 @@ cmd_gate() {
 
   cleanup_gate() {
     if [ -n "$child" ]; then
-      kill "$child" 2>/dev/null || true
+      kill -TERM -"$child" 2>/dev/null || kill "$child" 2>/dev/null || true
       wait "$child" 2>/dev/null || true
       child=""
     fi
@@ -245,8 +245,9 @@ cmd_gate() {
 
   rc=0
   (
-    cd "$wt" &&
-    TMPDIR="$gate_tmp" OKFMEM_TEST_SLICE=full python3 scripts/gate_test.py
+    cd "$wt" || exit 1
+    export TMPDIR="$gate_tmp" OKFMEM_TEST_SLICE=full
+    exec python3 -c 'import os, sys; os.setpgrp(); os.execvp(sys.argv[1], sys.argv[1:])' python3 scripts/gate_test.py
   ) &
   child=$!
   wait "$child" || rc=$?
@@ -320,33 +321,35 @@ cmd_prepare() {
   run git commit -q -m "$subject"
   run python3 scripts/check-leaks.py
 
-  local slug prompt pr_body tmp_body=""
+  local slug prompt pr_body tmp_body="" base_tmp
   slug=$(repo_slug)
   prompt="Push $branch and open the release PR on $slug?"
   pr_body="$NOTES"
   if [ "$SKIP_MAC_GATE" = 1 ]; then
     prompt="Push $branch and open the release PR on $slug (macOS gate skipped: $SKIP_MAC_REASON)?"
-  fi
-  if confirm "$prompt"; then
-    if [ "$SKIP_MAC_GATE" = 1 ] && [ "$DRY" = 0 ]; then
-      tmp_body=$(mktemp "${TMPDIR:-/tmp}/okfmem-pr-body.XXXXXX")
+    base_tmp=${TMPDIR:-/tmp}
+    base_tmp=${base_tmp%/}
+    tmp_body="$base_tmp/okfmem-pr-body-v$new.md"
+    pr_body="$tmp_body"
+    if [ "$DRY" = 0 ]; then
       {
         cat "$NOTES"
         printf '\n\n**macOS gate skipped:** %s\n' "$SKIP_MAC_REASON"
       } > "$tmp_body"
-      pr_body="$tmp_body"
     fi
+  fi
+  if confirm "$prompt"; then
     run git push -q -u "$REMOTE" "$branch"
     local pr_rc=0
     run gh pr create --repo "$slug" --base main --head "$branch" --title "$subject" --body-file "$pr_body" || pr_rc=$?
-    [ -n "$tmp_body" ] && rm -f "$tmp_body"
+    [ -n "$tmp_body" ] && [ "$DRY" = 0 ] && [ "$pr_rc" -eq 0 ] && rm -f "$tmp_body"
     [ "$pr_rc" -eq 0 ] || exit "$pr_rc"
     say "merge the PR, then: scripts/release.sh publish $new --notes $NOTES"
   else
     say "not pushed. To finish by hand:"
     printf '  git push -u %s %s\n' "$REMOTE" "$branch"
     printf '  gh pr create --repo %s --base main --head %s --title %s --body-file %s\n' \
-      "$slug" "$branch" "$(q "$subject")" "$(q "$NOTES")"
+      "$slug" "$branch" "$(q "$subject")" "$(q "$pr_body")"
   fi
 }
 

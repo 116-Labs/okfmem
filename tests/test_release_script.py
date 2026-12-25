@@ -50,12 +50,16 @@ else:
     print(os.uname().sysname)
 """
 
-FAKE_GATE_TEST = r"""import os, sys, time
+FAKE_GATE_TEST = r"""import os, subprocess, sys, time
 if os.environ.get("GATE_LOG"):
     with open(os.environ["GATE_LOG"], "w") as f:
         f.write(f"slice={os.environ.get('OKFMEM_TEST_SLICE', '')}\n")
         f.write(f"tmpdir={os.environ.get('TMPDIR', '')}\n")
         f.write(f"cwd={os.getcwd()}\n")
+if os.environ.get("GATE_CHILD_PID_FILE"):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    with open(os.environ["GATE_CHILD_PID_FILE"], "w") as f:
+        f.write(str(child.pid))
 if os.environ.get("GATE_SLEEP"):
     time.sleep(float(os.environ["GATE_SLEEP"]))
 sys.exit(int(os.environ.get("GATE_EXIT", "0")))
@@ -350,25 +354,43 @@ def test_gate_interrupt_removes_worktree_and_preserves_others(repo):
     other_wt = repo["tmp"] / "other-wt"
     _git(repo["work"], "worktree", "add", "-q", str(other_wt), "-b", "other-branch")
     gate_log = repo["tmp"] / "gate.log"
-    e = dict(os.environ, GATE_OS="Darwin", GATE_SLEEP="30", GATE_LOG=str(gate_log))
+    child_pid_file = repo["tmp"] / "gate-child.pid"
+    e = dict(os.environ, GATE_OS="Darwin", GATE_SLEEP="30", GATE_LOG=str(gate_log),
+             GATE_CHILD_PID_FILE=str(child_pid_file))
     proc = subprocess.Popen(
         [os.environ.get("RELEASE_TEST_BASH", "bash"), SCRIPT, "gate"],
         cwd=repo["work"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         stdin=subprocess.DEVNULL, text=True, env=e,
     )
+    grandchild_pid = None
     try:
         for _ in range(100):
-            if gate_log.exists() and "cwd=" in gate_log.read_text():
+            if gate_log.exists() and "cwd=" in gate_log.read_text() and child_pid_file.exists() and child_pid_file.read_text().strip():
+                grandchild_pid = int(child_pid_file.read_text().strip())
                 break
             time.sleep(0.05)
         else:
             pytest.fail("gate_test.py did not start in time")
         proc.send_signal(signal.SIGINT)
         proc.wait(timeout=10)
+        for _ in range(40):
+            try:
+                os.kill(grandchild_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                break
+        else:
+            os.kill(grandchild_pid, signal.SIGKILL)
+            pytest.fail("grandchild process survived gate interrupt")
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        if grandchild_pid is not None:
+            try:
+                os.kill(grandchild_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     assert proc.returncode != 0
     assert not record.exists()
     wt_list = _git(repo["work"], "worktree", "list")
@@ -396,10 +418,29 @@ def test_prepare_skip_mac_gate(repo):
     pr_body = repo["tmp"] / "pr-body.md"
     p = rel(repo, "prepare", "minor", "--notes", str(repo["notes"]),
             "--skip-mac-gate", "hotfix for linux", "--yes",
-            env={"GH_PR_BODY": str(pr_body)})
+            env={"GH_PR_BODY": str(pr_body), "TMPDIR": str(repo["tmp"])})
     assert p.returncode == 0, p.stderr
     assert "hotfix for linux" in p.stdout
     assert "hotfix for linux" in pr_body.read_text()
+
+
+def test_prepare_skip_mac_gate_dry_run_and_hand_finish_use_combined_body(repo):
+    record = _gate_record(repo["work"])
+    record.unlink()
+    dry = rel(repo, "prepare", "minor", "--notes", str(repo["notes"]),
+              "--skip-mac-gate", "hotfix for linux", "--dry-run",
+              env={"TMPDIR": str(repo["tmp"])})
+    assert dry.returncode == 0, dry.stderr
+    expected_body = repo["tmp"] / "okfmem-pr-body-v0.3.0.md"
+    assert f"--body-file {expected_body}" in dry.stdout
+    assert not expected_body.exists()
+
+    hand = rel(repo, "prepare", "minor", "--notes", str(repo["notes"]),
+               "--skip-mac-gate", "hotfix for linux",
+               env={"TMPDIR": str(repo["tmp"])})
+    assert hand.returncode == 0, hand.stderr
+    assert f"--body-file {expected_body}" in hand.stdout
+    assert "hotfix for linux" in expected_body.read_text()
 
 
 @pytest.mark.parametrize("reason", ["", "   "])

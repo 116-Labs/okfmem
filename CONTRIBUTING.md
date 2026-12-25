@@ -48,10 +48,12 @@ approves CI by hand. Spam pull requests are closed and labelled `invalid`.
 `okfmem update` installs from `main`, so a release names what `main` already ships:
 `VERSION`, an annotated `vX.Y.Z` tag and a GitHub release. `scripts/release.sh`
 does every step and checks each one first (on `main`, clean, even with origin,
-CI green, the version is newer, the tag is free):
+CI green, the macOS gate passed for `HEAD` or `--skip-mac-gate "<reason>"`,
+the version is newer, the tag is free):
 
 ```bash
 scripts/release.sh status                        # commits since the last tag + suggested bump
+scripts/release.sh gate                          # on a Mac, before prepare: full test suite on origin/main
 scripts/release.sh prepare minor --notes notes.md --title "short headline"   # release PR
 # merge the PR, then:
 scripts/release.sh publish X.Y.Z --notes notes.md   # tag the VERSION commit + GitHub release
