@@ -24,7 +24,9 @@ Fail-open contract (this is the part #16's SessionStart hook depends on):
     reported; `okfmem pull` run manually exits 1 so a human notices and
     resolves the store by hand. Besides a failed caller-supplied token (below),
     this is the ONLY non-zero exit case.
-  - No upstream configured, or already up to date: clean no-op, exit 0.
+  - No upstream configured: if the remote has the same branch sharing
+    history, connect it and pull (can exit 1 on a conflict); otherwise clean
+    no-op, exit 0. Already up to date: clean no-op, exit 0.
   - `$OKFMEM_GIT_TOKEN` (the --store store) and `$OKFMEM_GIT_TOKEN_<NAME>` (an
     attached store) authenticate HTTPS through a one-shot credential helper
     (#140). A fetch that fails with one exits 1 with one line naming the store;
@@ -54,6 +56,7 @@ import json
 import os
 import re
 import select
+import shlex
 import subprocess
 import sys
 import time
@@ -235,6 +238,27 @@ def _reset_registry_only_unpushed(store):
         _safe_git(store, "checkout", "--", "registry.json")
 
 
+def _connect_shared_upstream(store):
+    """Connect branch to <remote>/<branch> when both exist and share history (#319)."""
+    branch_cp = _safe_git(store, "symbolic-ref", "--short", "HEAD")
+    branch = branch_cp.stdout.strip() if branch_cp.returncode == 0 else ""
+    if not branch:
+        return False
+    remotes_cp = _safe_git(store, "remote")
+    remotes = ([r.strip() for r in remotes_cp.stdout.splitlines() if r.strip()]
+               if remotes_cp.returncode == 0 else [])
+    remote = ("origin" if "origin" in remotes
+              else (remotes[0] if len(remotes) == 1 else None))
+    if not remote:
+        return False
+    remote_ref = f"{remote}/{branch}"
+    if _safe_git(store, "rev-parse", "--verify", f"refs/remotes/{remote_ref}").returncode != 0:
+        return False
+    if _safe_git(store, "merge-base", "HEAD", f"refs/remotes/{remote_ref}").returncode != 0:
+        return False
+    return _safe_git(store, "branch", "--set-upstream-to", remote_ref, branch).returncode == 0
+
+
 def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
     """Fetch + integrate remote changes into `store`. Returns a dict:
 
@@ -280,6 +304,8 @@ def pull_store(store, timeout=DEFAULT_TIMEOUT, token=None):
             return res
 
         upstream = _safe_git(store, "rev-parse", "@{u}")
+        if upstream.returncode != 0 and _connect_shared_upstream(store):
+            upstream = _safe_git(store, "rev-parse", "@{u}")
         if upstream.returncode != 0:
             res["reason"] = "no upstream configured — nothing to pull."
             return res
@@ -739,6 +765,212 @@ def _read_stdin_session_payload():
         return {}
 
 
+def _format_utc(dt):
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ensure_okfmem_ignored(store):
+    if not os.path.isdir(os.path.join(store, ".git")):
+        return
+    if _safe_git(store, "check-ignore", "-q", ".okfmem").returncode == 0:
+        return
+    cp = _safe_git(store, "rev-parse", "--git-path", "info/exclude")
+    if cp.returncode != 0 or not cp.stdout.strip():
+        return
+    excl = cp.stdout.strip()
+    if not os.path.isabs(excl):
+        excl = os.path.join(store, excl)
+    try:
+        os.makedirs(os.path.dirname(excl), exist_ok=True)
+        existing = b""
+        if os.path.isfile(excl):
+            with open(excl, "rb") as f:
+                existing = f.read()
+        if b".okfmem/" not in existing.splitlines():
+            with open(excl, "ab") as f:
+                if existing and not existing.endswith((b"\n", b"\r")):
+                    f.write(b"\n")
+                f.write(b".okfmem/\n")
+    except OSError:
+        pass
+
+
+def record_pull_health(store, res, now=None):
+    """Write <store>/.okfmem/health.json after a pull; lock-skips change nothing (#319)."""
+    if not isinstance(res, dict) or not store or not str(store).strip():
+        return None
+    reason_raw = (res.get("reason") or "").strip()
+    if "holds the lock" in reason_raw:
+        return None
+    store = os.path.abspath(os.path.expanduser(store))
+    if not os.path.isdir(store):
+        return None
+
+    okfmem_dir = os.path.join(store, ".okfmem")
+    health_path = os.path.join(okfmem_dir, "health.json")
+    existing = {}
+    if os.path.isfile(health_path):
+        try:
+            with open(health_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    existing = loaded
+        except (OSError, ValueError):
+            pass
+
+    ts = _format_utc(now or datetime.now(timezone.utc))
+    if res.get("pulled") or res.get("up_to_date"):
+        data = {"last_ok": ts, "failing_since": None, "reason": None}
+    else:
+        first_line = reason_raw.splitlines()[0].strip() if reason_raw else "pull failed"
+        data = {
+            "last_ok": existing.get("last_ok"),
+            "failing_since": existing.get("failing_since") or ts,
+            "reason": first_line,
+        }
+
+    tmp_path = health_path + ".tmp"
+    try:
+        _ensure_okfmem_ignored(store)
+        os.makedirs(okfmem_dir, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, health_path)
+    except OSError:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        return None
+    return data
+
+
+def _has_remote(store):
+    if not os.path.isdir(os.path.join(store, ".git")):
+        return True
+    cp = _safe_git(store, "remote")
+    return cp.returncode == 0 and bool(cp.stdout.strip())
+
+
+def _format_age(seconds):
+    days = int(seconds // 86400)
+    if days >= 2:
+        return f"{days} days"
+    if days == 1:
+        return "1 day"
+    return f"{int(seconds // 3600)}h"
+
+
+def _claim_nudge_stale(okfmem_dir, today_date, interval_days):
+    """Atomically check and claim the stale-store cooldown under a per-store lock (#319)."""
+    os.makedirs(okfmem_dir, exist_ok=True)
+    lock_path = os.path.join(okfmem_dir, "nudge_stale.lock")
+    nudge_file = os.path.join(okfmem_dir, "nudge_stale")
+    deadline = time.monotonic() + 2.0
+    fd = None
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lock_path) > 30:
+                    os.remove(lock_path)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+    try:
+        if os.path.isfile(nudge_file):
+            try:
+                with open(nudge_file, "r", encoding="utf-8") as f:
+                    last_date = datetime.strptime(f.read().strip(), "%Y-%m-%d").date()
+                if (today_date - last_date).days < interval_days:
+                    return False
+            except (OSError, ValueError):
+                pass
+        tmp_path = f"{nudge_file}.{os.getpid()}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(today_date.strftime("%Y-%m-%d"))
+        os.replace(tmp_path, nudge_file)
+        return True
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
+
+
+def _quote_store_arg(store, is_windows=None):
+    if is_windows is None:
+        is_windows = os.name == "nt"
+    if not is_windows:
+        return shlex.quote(store)
+    quoted = subprocess.list2cmdline([store])
+    if quoted.startswith('"') and quoted.endswith('"'):
+        return quoted
+    escaped = store.replace('"', '\\"')
+    if escaped.endswith("\\"):
+        escaped += "\\"
+    return f'"{escaped}"'
+
+
+def stale_store_notice(store, label=None, now=None):
+    """Return a one-line notice when <store> has failed for >24h (#319), rate-limited
+    to once a day (once a week with no remote) via <store>/.okfmem/nudge_stale."""
+    try:
+        if not store or not str(store).strip():
+            return None
+        store = os.path.abspath(os.path.expanduser(store))
+        okfmem_dir = os.path.join(store, ".okfmem")
+        health_path = os.path.join(okfmem_dir, "health.json")
+        if not os.path.isfile(health_path):
+            return None
+        with open(health_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        failing_since = data.get("failing_since")
+        if not failing_since:
+            return None
+        failing_dt = datetime.fromisoformat(failing_since.replace("Z", "+00:00"))
+        if failing_dt.tzinfo is None:
+            failing_dt = failing_dt.replace(tzinfo=timezone.utc)
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        age_secs = (now_dt - failing_dt).total_seconds()
+        if age_secs <= 86400:
+            return None
+
+        interval_days = 7 if not _has_remote(store) else 1
+        today_date = now_dt.astimezone(timezone.utc).date()
+        if not _claim_nudge_stale(okfmem_dir, today_date, interval_days):
+            return None
+
+        age_str = _format_age(age_secs)
+        reason = (data.get("reason") or "pull failed").splitlines()[0].strip()
+        prefix = f"okfmem pull [{label}]" if label else "okfmem pull"
+        quoted = _quote_store_arg(store)
+        cmd = f"okfmem pull --store {quoted}"
+        return (f"{prefix}: store has not updated for {age_str} ({reason}). "
+                f"Run `{cmd}` to inspect.")
+    except Exception:
+        return None
+
+
 def check_inbox_nudge(store, quiet=False):
     """Check pending inbox count and print nudge if over threshold.
     For quiet pulls, at most once per day per store, persisted in <store>/.okfmem/nudge_inbox."""
@@ -823,12 +1055,22 @@ def main():
             failed_lines.append(line)
 
     res = pull_store(args.store, token=ms.store_token())
+    record_pull_health(args.store, res)
     if not args.quiet or res.get("auth_failed"):
         say(f"okfmem pull: {res['reason']}")
+    stale = stale_store_notice(args.store)
+    if stale:
+        say(stale, failed=True)
     attached = pull_attached(args.store)
     for a, r in attached:
         if not args.quiet or r.get("auth_failed") or r.get("token_clash"):
             say(f"okfmem pull [{a['name']}]: {r['reason']}")
+        if not a.get("path"):
+            continue
+        record_pull_health(a["path"], r)
+        a_stale = stale_store_notice(a["path"], label=a["name"])
+        if a_stale:
+            say(a_stale, failed=True)
 
     if not args.no_views:
         refresh_pulled_views(args.store, res, attached)

@@ -766,3 +766,356 @@ def test_overrides_change_is_committed_and_synced(tmp_path):
     assert remote_reg["overrides"]["/local/only"] == "renamed"
     assert "/local/only" not in remote_reg["map"]
     assert not (Path(other) / ".okfmem" / "registry.local.json").exists()
+
+
+# --------------------------------------------------------------------------
+# Pull health tracking, stale-store notices, and upstream auto-repair (#319)
+# --------------------------------------------------------------------------
+
+def test_record_pull_health_success_writes_last_ok_and_clears_failure(tmp_path):
+    import json as _json
+    from datetime import datetime, timezone
+
+    store = str(tmp_path / "store")
+    os.makedirs(store)
+    t0 = datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 24, 13, 0, 0, tzinfo=timezone.utc)
+
+    mp.record_pull_health(store, {"offline": True, "reason": "net down\ndetails"}, now=t0)
+    health_path = os.path.join(store, ".okfmem", "health.json")
+    with open(health_path, encoding="utf-8") as f:
+        data = _json.load(f)
+    assert data == {
+        "last_ok": None,
+        "failing_since": "2026-12-24T10:00:00Z",
+        "reason": "net down",
+    }
+
+    mp.record_pull_health(store, {"pulled": True, "reason": "fast-forwarded."}, now=t1)
+    with open(health_path, encoding="utf-8") as f:
+        data = _json.load(f)
+    assert data == {
+        "last_ok": "2026-12-24T12:00:00Z",
+        "failing_since": None,
+        "reason": None,
+    }
+
+    mp.record_pull_health(store, {"up_to_date": True, "reason": "already up to date."}, now=t2)
+    with open(health_path, encoding="utf-8") as f:
+        data = _json.load(f)
+    assert data["last_ok"] == "2026-12-24T13:00:00Z"
+    assert data["failing_since"] is None
+    assert data["reason"] is None
+
+
+def test_record_pull_health_preserves_first_failing_since_and_ignores_lock_skip(tmp_path):
+    import json as _json
+    from datetime import datetime, timezone
+
+    store = str(tmp_path / "store")
+    os.makedirs(store)
+    t0 = datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 24, 15, 0, 0, tzinfo=timezone.utc)
+
+    mp.record_pull_health(
+        store, {"reason": "another okfmem sync/pull holds the lock; skipped."}, now=t0
+    )
+    health_path = os.path.join(store, ".okfmem", "health.json")
+    assert not os.path.exists(health_path)
+
+    mp.record_pull_health(store, {"offline": True, "reason": "first failure"}, now=t0)
+    mp.record_pull_health(store, {"offline": True, "reason": "second failure"}, now=t1)
+    mp.record_pull_health(
+        store, {"reason": "another okfmem sync/pull holds the lock; skipped."}, now=t1
+    )
+
+    with open(health_path, encoding="utf-8") as f:
+        data = _json.load(f)
+    assert data["failing_since"] == "2026-12-24T10:00:00Z"
+    assert data["reason"] == "second failure"
+
+
+def test_stale_store_notice_after_24h_quiet_once_a_day(tmp_path, monkeypatch, capsys):
+    import json as _json
+    from datetime import datetime, timedelta, timezone
+
+    _origin, store = _seed(tmp_path)
+    _git(store, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    failing_since = (datetime.now(timezone.utc) - timedelta(hours=25)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    os.makedirs(os.path.join(store, ".okfmem"), exist_ok=True)
+    with open(os.path.join(store, ".okfmem", "health.json"), "w", encoding="utf-8") as f:
+        _json.dump({"last_ok": None, "failing_since": failing_since, "reason": "old"}, f)
+
+    monkeypatch.setattr(mp, "pull_attached", lambda *a, **k: [])
+    monkeypatch.setattr(mp, "unlinked_repo_notice", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "check_inbox_nudge", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["okfmem", "--quiet", "--store", store])
+
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert len(out) == 1
+    assert "okfmem pull" in out[0]
+    assert ("1 day" in out[0] or "25h" in out[0])
+
+    # Second run on the same day is suppressed.
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == ""
+
+
+def test_stale_store_notice_hook_mode_json(tmp_path, monkeypatch, capsys):
+    import io
+    import json as _json
+    from datetime import datetime, timedelta, timezone
+
+    _origin, store = _seed(tmp_path)
+    _git(store, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    failing_since = (datetime.now(timezone.utc) - timedelta(hours=50)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    os.makedirs(os.path.join(store, ".okfmem"), exist_ok=True)
+    with open(os.path.join(store, ".okfmem", "health.json"), "w", encoding="utf-8") as f:
+        _json.dump({"last_ok": None, "failing_since": failing_since, "reason": "old"}, f)
+
+    monkeypatch.setattr(mp, "pull_attached", lambda *a, **k: [])
+    monkeypatch.setattr(mp, "unlinked_repo_notice", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "check_inbox_nudge", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "record_session_start", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name": "SessionStart", "session_id": "s1"}'))
+    monkeypatch.setattr(sys, "argv", ["okfmem", "--quiet", "--store", store])
+
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    doc = _json.loads(capsys.readouterr().out)
+    ctx = doc["hookSpecificOutput"]["additionalContext"]
+    sys_msg = doc["systemMessage"]
+    assert "2 days" in ctx
+    assert "okfmem pull --store" in ctx
+    assert "2 days" in sys_msg
+    assert "okfmem pull --store" in sys_msg
+
+
+def test_stale_store_notice_no_remote_once_a_week(tmp_path):
+    import json as _json
+    from datetime import datetime, timedelta, timezone
+
+    store = str(tmp_path / "local-only")
+    os.makedirs(store)
+    _git(store, "init", "-q")
+    _config(store)
+    _commit(store, "a.txt", "1")
+
+    t0 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+    failing_since = (t0 - timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    os.makedirs(os.path.join(store, ".okfmem"), exist_ok=True)
+    with open(os.path.join(store, ".okfmem", "health.json"), "w", encoding="utf-8") as f:
+        _json.dump(
+            {
+                "last_ok": None,
+                "failing_since": failing_since,
+                "reason": "no upstream configured — nothing to pull.",
+            },
+            f,
+        )
+
+    assert mp.stale_store_notice(store, now=t0) is not None
+    assert mp.stale_store_notice(store, now=t0 + timedelta(days=2)) is None
+    assert mp.stale_store_notice(store, now=t0 + timedelta(days=7)) is not None
+
+
+def test_pull_sets_upstream_when_remote_branch_shares_history(tmp_path):
+    origin, store = _seed(tmp_path)
+    _advance_remote(tmp_path, origin, "adv", "2")
+    _git(store, "branch", "--unset-upstream")
+    assert _git(store, "rev-parse", "@{u}", check=False).returncode != 0
+
+    res = mp.pull_store(store)
+    assert res["pulled"] is True
+    assert res["conflict"] is False
+    assert _git(store, "rev-parse", "@{u}", check=False).returncode == 0
+    with open(os.path.join(store, "a.txt"), encoding="utf-8") as f:
+        assert f.read() == "2"
+
+
+def test_pull_does_not_connect_unrelated_history(tmp_path):
+    origin, seeded = _seed(tmp_path)
+    branch = _git(seeded, "symbolic-ref", "--short", "HEAD").stdout.strip()
+
+    local = str(tmp_path / "unrelated")
+    os.makedirs(local)
+    _git(local, "init", "-q", "-b", branch)
+    _config(local)
+    _commit(local, "b.txt", "unrelated")
+    _git(local, "remote", "add", "origin", origin)
+
+    res = mp.pull_store(local)
+    assert res["pulled"] is False
+    assert res["conflict"] is False
+    assert "no upstream" in res["reason"]
+    assert _git(local, "rev-parse", "@{u}", check=False).returncode != 0
+
+
+def test_attached_store_stale_notice_in_own_line(tmp_path, monkeypatch, capsys):
+    import json as _json
+    from datetime import datetime, timedelta, timezone
+
+    _origin, home = _seed(tmp_path)
+    attached_dir = str(tmp_path / "team")
+    os.makedirs(os.path.join(attached_dir, ".okfmem"), exist_ok=True)
+    failing_since = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    with open(os.path.join(attached_dir, ".okfmem", "health.json"), "w", encoding="utf-8") as f:
+        _json.dump({"last_ok": None, "failing_since": failing_since, "reason": "offline"}, f)
+
+    monkeypatch.setattr(
+        mp,
+        "pull_attached",
+        lambda *a, **k: [
+            (
+                {"name": "team", "path": attached_dir, "remote": None},
+                {
+                    "pulled": False,
+                    "up_to_date": False,
+                    "conflict": False,
+                    "offline": True,
+                    "auth_failed": False,
+                    "reason": "fetch failed",
+                },
+            )
+        ],
+    )
+    monkeypatch.setattr(mp, "unlinked_repo_notice", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "check_inbox_nudge", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["okfmem", "--quiet", "--store", home])
+
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert any("[team]" in line and "okfmem pull --store" in line for line in out)
+
+
+def test_stale_store_notice_quotes_store_path_with_spaces(tmp_path):
+    import json as _json
+    from datetime import datetime, timedelta, timezone
+
+    store = str(tmp_path / "team store")
+    os.makedirs(os.path.join(store, ".okfmem"), exist_ok=True)
+    failing_since = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    with open(os.path.join(store, ".okfmem", "health.json"), "w", encoding="utf-8") as f:
+        _json.dump({"last_ok": None, "failing_since": failing_since, "reason": "offline"}, f)
+
+    notice = mp.stale_store_notice(store)
+    assert notice is not None
+    assert "okfmem pull --store " in notice
+    assert f"'{store}'" in notice or f'"{store}"' in notice
+
+
+def test_main_ignores_okfmem_dir_in_store_without_gitignore(tmp_path, monkeypatch):
+    _origin, store = _seed(tmp_path)
+    monkeypatch.setattr(mp, "pull_attached", lambda *a, **k: [])
+    monkeypatch.setattr(mp, "unlinked_repo_notice", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "check_inbox_nudge", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["okfmem", "--quiet", "--store", store])
+
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    assert os.path.isfile(os.path.join(store, ".okfmem", "health.json"))
+    assert _git(store, "status", "--porcelain").stdout.strip() == ""
+
+
+def test_main_skips_empty_attached_path_for_health_and_notice(tmp_path, monkeypatch):
+    _origin, home = _seed(tmp_path)
+    cwd_dir = tmp_path / "project"
+    cwd_dir.mkdir()
+    _git(str(cwd_dir), "init", "-q")
+    monkeypatch.chdir(cwd_dir)
+
+    monkeypatch.setattr(
+        mp,
+        "pull_attached",
+        lambda *a, **k: [
+            (
+                {"name": "?", "path": "", "remote": None},
+                {
+                    "pulled": False,
+                    "up_to_date": False,
+                    "conflict": False,
+                    "offline": False,
+                    "auth_failed": False,
+                    "reason": "could not read attached stores",
+                },
+            )
+        ],
+    )
+    monkeypatch.setattr(mp, "unlinked_repo_notice", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "check_inbox_nudge", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["okfmem", "--quiet", "--store", home])
+
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    assert not (cwd_dir / ".okfmem").exists()
+
+
+def test_main_handles_non_utf8_exclude_file(tmp_path, monkeypatch):
+    _origin, store = _seed(tmp_path)
+    excl = os.path.join(store, ".git", "info", "exclude")
+    os.makedirs(os.path.dirname(excl), exist_ok=True)
+    with open(excl, "wb") as f:
+        f.write(b"# caf\xe9\n")
+
+    monkeypatch.setattr(mp, "pull_attached", lambda *a, **k: [])
+    monkeypatch.setattr(mp, "unlinked_repo_notice", lambda *a, **k: None)
+    monkeypatch.setattr(mp, "check_inbox_nudge", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["okfmem", "--quiet", "--store", store])
+
+    with pytest.raises(SystemExit) as exc:
+        mp.main()
+    assert exc.value.code == 0
+    assert os.path.isfile(os.path.join(store, ".okfmem", "health.json"))
+    with open(excl, "rb") as f:
+        raw = f.read()
+    assert b"# caf\xe9\n" in raw
+    assert b".okfmem/" in raw.splitlines()
+
+
+def test_stale_store_notice_concurrent_calls_emit_once(tmp_path):
+    import concurrent.futures
+    import json as _json
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    store = str(tmp_path / "concurrent")
+    os.makedirs(os.path.join(store, ".okfmem"), exist_ok=True)
+    t0 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+    failing_since = (t0 - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(os.path.join(store, ".okfmem", "health.json"), "w", encoding="utf-8") as f:
+        _json.dump({"last_ok": None, "failing_since": failing_since, "reason": "offline"}, f)
+
+    barrier = threading.Barrier(4)
+
+    def _call():
+        barrier.wait()
+        return mp.stale_store_notice(store, now=t0)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(lambda _: _call(), range(4)))
+    emitted = [r for r in results if r is not None]
+    assert len(emitted) == 1
+
+
+def test_quote_store_arg_windows_always_double_quoted():
+    assert mp._quote_store_arg(r"C:\Stores\R&D", is_windows=True) == r'"C:\Stores\R&D"'
+    assert mp._quote_store_arg(r"C:\Stores\team store", is_windows=True) == r'"C:\Stores\team store"'
