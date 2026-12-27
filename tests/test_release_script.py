@@ -52,7 +52,10 @@ else:
     print(os.uname().sysname)
 """
 
-FAKE_GATE_TEST = r"""import os, subprocess, sys, time
+FAKE_GATE_TEST = r"""import os, signal, subprocess, sys, time
+if os.environ.get("GATE_SIGINT_FILE"):
+    with open(os.environ["GATE_SIGINT_FILE"], "w") as f:
+        f.write("ignored" if signal.getsignal(signal.SIGINT) == signal.SIG_IGN else "default")
 if os.environ.get("GATE_LOG"):
     with open(os.environ["GATE_LOG"], "w") as f:
         f.write(f"slice={os.environ.get('OKFMEM_TEST_SLICE', '')}\n")
@@ -348,6 +351,13 @@ def test_gate_failure_exits_nonzero_and_leaves_no_record(repo):
     assert p.returncode == 2
     assert not record.exists()
     assert len(_git(repo["work"], "worktree", "list", "--porcelain").split("worktree ")) == 2
+
+
+def test_gate_suite_does_not_inherit_ignored_sigint(repo):
+    sigint_file = repo["tmp"] / "sigint.txt"
+    p = rel(repo, "gate", env={"GATE_OS": "Darwin", "GATE_SIGINT_FILE": str(sigint_file)})
+    assert p.returncode == 0, p.stderr
+    assert sigint_file.read_text() == "default"
 
 
 def test_gate_interrupt_removes_worktree_and_preserves_others(repo):
