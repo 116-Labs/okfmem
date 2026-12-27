@@ -433,7 +433,10 @@ Connect a client to `https://<host>/mcp`:
   ```bash
   claude mcp add --transport http --callback-port 8080 <name> https://<host>/mcp
   ```
-- **Claude.ai:** add a custom connector with URL `https://<host>/mcp`.
+- **Claude.ai:** add a custom connector with URL `https://<host>/mcp`, and add `https://claude.ai/api/mcp/auth_callback` to **Allowed redirect URIs**.
+- **Muse:** in a chat, ask Muse to create a custom connector for `https://<host>/mcp` with dynamic client registration, and add `https://agent.meta.ai/api/hatch/oauth/callback` to **Allowed redirect URIs**.
+
+**Troubleshooting a `403`.** A `403` whose body names error 1010 comes from Cloudflare, not `okfmem`: Cloudflare refused the client before the request arrived, for example one that sent Python's default `User-Agent`. Have the client send its own `User-Agent`. `okfmem`'s own `403`, for an email that is not allowed, has the body `{"error": "forbidden"}`.
 
 See [#307](https://github.com/116-Labs/okfmem/issues/307) for which clients have been verified end to end.
 
