@@ -10,8 +10,9 @@
 Requirements: Python 3 (stdlib only — no dependencies) and `git`. Runs natively on macOS, Linux, and Windows.
 
 ```bash
-# 1. Clone the engine (this repo)
-git clone https://github.com/116-Labs/okfmem.git ~/okfmem
+# 1. Clone the engine (this repo) at the latest release, staying on branch main
+git clone https://github.com/116-Labs/okfmem.git ~/okfmem &&
+  git -C ~/okfmem reset --keep "$(git -C ~/okfmem tag --list 'v[0-9]*' --merged origin/main --sort=-v:refname | head -n 1)"
 cd ~/okfmem
 
 # 2. Run the automated installer
@@ -22,6 +23,7 @@ cd ~/okfmem
 
 ```powershell
 git clone https://github.com/116-Labs/okfmem.git $env:USERPROFILE\okfmem
+if ($?) { git -C $env:USERPROFILE\okfmem reset --keep (git -C $env:USERPROFILE\okfmem tag --list 'v[0-9]*' --merged origin/main --sort=-v:refname | Select-Object -First 1) }
 cd $env:USERPROFILE\okfmem
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
@@ -121,7 +123,9 @@ instead of showing them — no state is changed.
 
 ### Updating
 
-The engine is a git clone, so updating it is one command — same on every OS:
+The engine is a git clone, so updating it is one command — same on every OS.
+A fresh install starts at the latest release (on branch `main`), so
+`okfmem update --check` reports `up to date` right after installing:
 
 ```bash
 okfmem update          # fast-forward to the latest release tag, then re-run init
