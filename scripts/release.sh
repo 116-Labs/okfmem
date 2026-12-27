@@ -2,12 +2,15 @@
 # release.sh — cut an okfmem release the same way every time (maintainer tool).
 #
 #   scripts/release.sh status
-#   scripts/release.sh prepare <X.Y.Z|major|minor|patch> --notes FILE [--title TEXT] [--yes] [--dry-run]
+#   scripts/release.sh gate [--dry-run]
+#   scripts/release.sh prepare <X.Y.Z|major|minor|patch> --notes FILE [--title TEXT] [--skip-mac-gate REASON] [--yes] [--dry-run]
 #   scripts/release.sh publish <X.Y.Z> --notes FILE [--yes] [--dry-run]
 #
 # status   read-only: current VERSION, latest v* tag, commits since it grouped by
 #          type, and the suggested bump (BREAKING/! -> major, feat -> minor, else patch).
-# prepare  checks main is clean, in sync with origin and green, then makes branch
+# gate     macOS-only: runs the full test suite in a detached origin/main worktree
+#          under a space-containing temp path and records the passing commit.
+# prepare  checks main is clean, in sync with origin, CI and the macOS gate, then makes branch
 #          release/vX.Y.Z with one commit that writes VERSION, runs the leak gate,
 #          and (after [y/N]) pushes it and opens the release PR with the notes as body.
 # publish  after that PR merged: checks origin/main's VERSION and CI, then (after
@@ -27,6 +30,8 @@ DRY=0
 YES=0
 NOTES=""
 TITLE=""
+SKIP_MAC_GATE=0
+SKIP_MAC_REASON=""
 
 die() { echo "release: $*" >&2; exit 1; }
 say() { echo "release: $*"; }
@@ -147,6 +152,10 @@ require_notes() {
   grep -q '[^[:space:]]' "$NOTES" || die "notes file is empty: $NOTES"
 }
 
+mac_gate_record() {
+  git rev-parse --git-path release-mac-gate
+}
+
 # ---------------------------------------------------------------- status
 
 cmd_status() {
@@ -187,6 +196,85 @@ cmd_status() {
   echo "suggested    $kind -> $(bump "$cur" "$kind")"
 }
 
+# ---------------------------------------------------------------- gate
+
+cmd_gate() {
+  local os
+  os=$(uname -s)
+  [ "$os" = Darwin ] || die "gate must run on macOS (got $os)"
+
+  local record
+  record=$(mac_gate_record)
+  if [ "$DRY" = 1 ]; then
+    echo "+ git fetch -q $REMOTE main"
+    echo "+ git worktree add -q --detach <tmp>/worktree <$REMOTE/main>"
+    echo "+ OKFMEM_TEST_SLICE=full python3 scripts/gate_test.py"
+    echo "+ printf '%s\\n' <sha> > $record"
+    return 0
+  fi
+
+  git fetch -q "$REMOTE" main
+  local sha base_tmp tmp_root wt gate_tmp child rc
+  sha=$(git rev-parse "$REMOTE/main")
+
+  base_tmp=${TMPDIR:-/tmp}
+  base_tmp=${base_tmp%/}
+  tmp_root=$(mktemp -d "$base_tmp/okfmem mac gate.XXXXXX")
+  wt="$tmp_root/worktree"
+  gate_tmp="$tmp_root/tmp"
+  child=""
+
+  cleanup_gate() {
+    if [ -n "$child" ]; then
+      kill -TERM -"$child" 2>/dev/null || kill "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+      child=""
+    fi
+    if [ -d "$wt" ]; then
+      git worktree remove --force "$wt" 2>/dev/null || true
+    fi
+    rm -rf "$tmp_root"
+  }
+
+  on_gate_signal() {
+    local sig="$1"
+    trap - EXIT INT TERM
+    rm -f "$record"
+    cleanup_gate
+    if [ "$sig" = INT ]; then exit 130; fi
+    exit 143
+  }
+
+  trap 'cleanup_gate' EXIT
+  trap 'on_gate_signal INT' INT
+  trap 'on_gate_signal TERM' TERM
+
+  mkdir -p "$gate_tmp"
+  git worktree add -q --detach "$wt" "$sha"
+
+  rc=0
+  (
+    cd "$wt" || exit 1
+    export TMPDIR="$gate_tmp" OKFMEM_TEST_SLICE=full
+    exec python3 -c 'import os, sys; os.setpgrp(); os.execvp(sys.argv[1], sys.argv[1:])' python3 scripts/gate_test.py
+  ) &
+  child=$!
+  wait "$child" || rc=$?
+  child=""
+
+  trap - EXIT INT TERM
+  cleanup_gate
+
+  if [ "$rc" -eq 0 ]; then
+    printf '%s\n' "$sha" > "$record"
+    say "macOS gate passed for ${sha:0:12}"
+  else
+    rm -f "$record"
+    say "macOS gate failed (exit $rc) for ${sha:0:12}"
+  fi
+  exit "$rc"
+}
+
 # ---------------------------------------------------------------- prepare
 
 cmd_prepare() {
@@ -210,7 +298,24 @@ cmd_prepare() {
   tag_exists "$new" && die "tag v$new already exists"
   branch="release/v$new"
   git rev-parse -q --verify "refs/heads/$branch" >/dev/null && die "branch $branch already exists"
-  require_ci_green "$(git rev-parse HEAD)"
+  local head_sha
+  head_sha=$(git rev-parse HEAD)
+  if [ "$SKIP_MAC_GATE" = 1 ]; then
+    grep -q '[^[:space:]]' <<<"$SKIP_MAC_REASON" || die "--skip-mac-gate requires a non-empty reason"
+    say "warning: skipping macOS gate: $SKIP_MAC_REASON"
+  else
+    local record recorded=""
+    record=$(mac_gate_record)
+    [ -f "$record" ] && recorded=$(tr -d '[:space:]' < "$record")
+    if [ "$recorded" != "$head_sha" ]; then
+      if [ -z "$recorded" ]; then
+        die "macOS gate has not passed for ${head_sha:0:12}; run: scripts/release.sh gate"
+      else
+        die "macOS gate passed for ${recorded:0:12}, not current HEAD ${head_sha:0:12}; run: scripts/release.sh gate"
+      fi
+    fi
+  fi
+  require_ci_green "$head_sha"
 
   local subject="chore(release): v$new"
   [ -n "$TITLE" ] && subject="$subject — $TITLE"
@@ -225,17 +330,37 @@ cmd_prepare() {
   run git commit -q -m "$subject"
   run python3 scripts/check-leaks.py
 
-  local slug
+  local slug prompt pr_body tmp_body="" base_tmp
   slug=$(repo_slug)
-  if confirm "Push $branch and open the release PR on $slug?"; then
+  prompt="Push $branch and open the release PR on $slug?"
+  pr_body="$NOTES"
+  if [ "$SKIP_MAC_GATE" = 1 ]; then
+    prompt="Push $branch and open the release PR on $slug (macOS gate skipped: $SKIP_MAC_REASON)?"
+    base_tmp=${TMPDIR:-/tmp}
+    base_tmp=${base_tmp%/}
+    if [ "$DRY" = 0 ]; then
+      tmp_body=$(mktemp "$base_tmp/okfmem-pr-body-v$new.XXXXXX")
+      {
+        cat "$NOTES"
+        printf '\n\n**macOS gate skipped:** %s\n' "$SKIP_MAC_REASON"
+      } > "$tmp_body"
+    else
+      tmp_body="$base_tmp/okfmem-pr-body-v$new.XXXXXX"
+    fi
+    pr_body="$tmp_body"
+  fi
+  if confirm "$prompt"; then
     run git push -q -u "$REMOTE" "$branch"
-    run gh pr create --repo "$slug" --base main --head "$branch" --title "$subject" --body-file "$NOTES"
+    local pr_rc=0
+    run gh pr create --repo "$slug" --base main --head "$branch" --title "$subject" --body-file "$pr_body" || pr_rc=$?
+    [ -n "$tmp_body" ] && [ "$DRY" = 0 ] && [ "$pr_rc" -eq 0 ] && rm -f "$tmp_body"
+    [ "$pr_rc" -eq 0 ] || exit "$pr_rc"
     say "merge the PR, then: scripts/release.sh publish $new --notes $NOTES"
   else
     say "not pushed. To finish by hand:"
     printf '  git push -u %s %s\n' "$REMOTE" "$branch"
     printf '  gh pr create --repo %s --base main --head %s --title %s --body-file %s\n' \
-      "$slug" "$branch" "$(q "$subject")" "$(q "$NOTES")"
+      "$slug" "$branch" "$(q "$subject")" "$(q "$pr_body")"
   fi
 }
 
@@ -314,7 +439,7 @@ publish_owed() {
 
 # ---------------------------------------------------------------- main
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; }
 
 [ $# -ge 1 ] || { usage; exit 2; }
 CMD=$1; shift
@@ -327,6 +452,11 @@ while [ $# -gt 0 ]; do
     --notes=*) NOTES=${1#--notes=} ;;
     --title) TITLE=${2:?--title needs text}; shift ;;
     --title=*) TITLE=${1#--title=} ;;
+    --skip-mac-gate)
+      [ $# -ge 2 ] || die "--skip-mac-gate needs a reason"
+      SKIP_MAC_GATE=1; SKIP_MAC_REASON=$2; shift ;;
+    --skip-mac-gate=*)
+      SKIP_MAC_GATE=1; SKIP_MAC_REASON=${1#--skip-mac-gate=} ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option: $1" ;;
     *) ARGS+=("$1") ;;
@@ -336,6 +466,7 @@ done
 
 case "$CMD" in
   status)  cmd_status ;;
+  gate)    cmd_gate ;;
   prepare) cmd_prepare "${ARGS[@]+"${ARGS[@]}"}" ;;
   publish) cmd_publish "${ARGS[@]+"${ARGS[@]}"}" ;;
   -h|--help|help) usage ;;
