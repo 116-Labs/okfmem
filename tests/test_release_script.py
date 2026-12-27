@@ -52,7 +52,10 @@ else:
     print(os.uname().sysname)
 """
 
-FAKE_GATE_TEST = r"""import os, subprocess, sys, time
+FAKE_GATE_TEST = r"""import os, signal, subprocess, sys, time
+if os.environ.get("GATE_SIGINT_FILE"):
+    with open(os.environ["GATE_SIGINT_FILE"], "w") as f:
+        f.write("ignored" if signal.getsignal(signal.SIGINT) == signal.SIG_IGN else "default")
 if os.environ.get("GATE_LOG"):
     with open(os.environ["GATE_LOG"], "w") as f:
         f.write(f"slice={os.environ.get('OKFMEM_TEST_SLICE', '')}\n")
@@ -117,10 +120,15 @@ def repo(tmp_path, monkeypatch):
     return {"work": work, "bare": bare, "log": log, "notes": notes, "tmp": tmp_path}
 
 
-def rel(r, *args, env=None):
+def _ignore_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def rel(r, *args, env=None, sigint_ignored=False):
     e = dict(os.environ, **(env or {}))
     return subprocess.run([os.environ.get("RELEASE_TEST_BASH", "bash"), SCRIPT, *args], cwd=r["work"], capture_output=True,
-                          text=True, stdin=subprocess.DEVNULL, env=e)
+                          text=True, stdin=subprocess.DEVNULL, env=e,
+                          preexec_fn=_ignore_sigint if sigint_ignored else None)
 
 
 def remote_has(r, ref):
@@ -348,6 +356,14 @@ def test_gate_failure_exits_nonzero_and_leaves_no_record(repo):
     assert p.returncode == 2
     assert not record.exists()
     assert len(_git(repo["work"], "worktree", "list", "--porcelain").split("worktree ")) == 2
+
+
+@pytest.mark.parametrize("sigint_ignored", [False, True])
+def test_gate_suite_does_not_inherit_ignored_sigint(repo, sigint_ignored):
+    sigint_file = repo["tmp"] / "sigint.txt"
+    p = rel(repo, "gate", env={"GATE_OS": "Darwin", "GATE_SIGINT_FILE": str(sigint_file)}, sigint_ignored=sigint_ignored)
+    assert p.returncode == 0, p.stderr
+    assert sigint_file.read_text() == "default"
 
 
 def test_gate_interrupt_removes_worktree_and_preserves_others(repo):

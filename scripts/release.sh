@@ -253,10 +253,11 @@ cmd_gate() {
   git worktree add -q --detach "$wt" "$sha"
 
   rc=0
+  # A non-interactive bash starts background jobs with SIGINT ignored; the suite must not inherit that (#354).
   (
     cd "$wt" || exit 1
     export TMPDIR="$gate_tmp" OKFMEM_TEST_SLICE=full
-    exec python3 -c 'import os, sys; os.setpgrp(); os.execvp(sys.argv[1], sys.argv[1:])' python3 scripts/gate_test.py
+    exec python3 -c 'import os, signal, sys; os.setpgrp(); signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' python3 scripts/gate_test.py
   ) &
   child=$!
   wait "$child" || rc=$?
