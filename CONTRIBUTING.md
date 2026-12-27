@@ -45,8 +45,9 @@ approves CI by hand. Spam pull requests are closed and labelled `invalid`.
 
 ## Cutting a release (maintainers)
 
-`okfmem update` installs from `main`, so a release names what `main` already ships:
-`VERSION`, an annotated `vX.Y.Z` tag and a GitHub release. `scripts/release.sh`
+`okfmem update` installs the latest `vX.Y.Z` release tag (use `--main` for
+unreleased commits on `main`). A release is `VERSION`, an annotated `vX.Y.Z` tag
+and a GitHub release. `scripts/release.sh`
 does every step and checks each one first (on `main`, clean, even with origin,
 CI green, the version is newer, the tag is free):
 

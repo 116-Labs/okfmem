@@ -400,8 +400,9 @@ def test_engine_behind_warns_with_update_hint(tmp_path, monkeypatch):
     (upstream_work / "VERSION").write_text("1.0.1\n", encoding="utf-8")
     _git(upstream_work, "add", "-A")
     _git(upstream_work, "commit", "-m", "v1.0.1")
-    _git(upstream_work, "push", "origin", "main")
-    _git(engine_clone, "fetch", "origin")
+    _git(upstream_work, "tag", "v1.0.1")
+    _git(upstream_work, "push", "--tags", "origin", "main")
+    _git(engine_clone, "fetch", "--tags", "origin")
 
     monkeypatch.setattr(mu, "ENGINE", str(engine_clone))
     res = md.check_engine(str(store))
@@ -419,9 +420,10 @@ def test_engine_stale_fetch_head_warns_with_update_check(tmp_path, monkeypatch):
     (engine_clone / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     _git(engine_clone, "add", "-A")
     _git(engine_clone, "commit", "-m", "v1")
+    _git(engine_clone, "tag", "v1.0.0")
     _git(engine_clone, "remote", "add", "origin", str(engine_remote))
-    _git(engine_clone, "push", "-u", "origin", "main")
-    _git(engine_clone, "fetch", "origin")
+    _git(engine_clone, "push", "--tags", "-u", "origin", "main")
+    _git(engine_clone, "fetch", "--tags", "origin")
 
     monkeypatch.setattr(mu, "ENGINE", str(engine_clone))
     fresh = md.check_engine(str(store))
@@ -436,6 +438,53 @@ def test_engine_stale_fetch_head_warns_with_update_check(tmp_path, monkeypatch):
     assert stale["status"] == "warn"
     assert "engine not compared with origin/main since" in stale["detail"]
     assert stale["fix"] == "okfmem update --check"
+
+
+def test_engine_ok_when_only_unreleased_commits_are_newer(tmp_path, monkeypatch):
+    store, _ = _make_healthy_store(tmp_path)
+    engine_remote = tmp_path / "engine-remote.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(engine_remote))
+    engine_clone = tmp_path / "engine"
+    _init_git_repo(engine_clone)
+    (engine_clone / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _git(engine_clone, "add", "-A")
+    _git(engine_clone, "commit", "-m", "v1")
+    _git(engine_clone, "tag", "v1.0.0")
+    _git(engine_clone, "remote", "add", "origin", str(engine_remote))
+    _git(engine_clone, "push", "--tags", "-u", "origin", "main")
+
+    upstream_work = tmp_path / "engine-up"
+    _git(tmp_path, "clone", str(engine_remote), str(upstream_work))
+    _git(upstream_work, "config", "user.name", "Up")
+    _git(upstream_work, "config", "user.email", "up@example.com")
+    (upstream_work / "unrel.txt").write_text("unreleased\n", encoding="utf-8")
+    _git(upstream_work, "add", "-A")
+    _git(upstream_work, "commit", "-m", "unreleased")
+    _git(upstream_work, "push", "origin", "main")
+    _git(engine_clone, "fetch", "--tags", "origin")
+
+    monkeypatch.setattr(mu, "ENGINE", str(engine_clone))
+    res = md.check_engine(str(store))
+    assert res["status"] == "ok"
+
+
+def test_engine_ok_when_no_release_tag_exists(tmp_path, monkeypatch):
+    store, _ = _make_healthy_store(tmp_path)
+    engine_remote = tmp_path / "engine-remote.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(engine_remote))
+    engine_clone = tmp_path / "engine"
+    _init_git_repo(engine_clone)
+    (engine_clone / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _git(engine_clone, "add", "-A")
+    _git(engine_clone, "commit", "-m", "v1")
+    _git(engine_clone, "remote", "add", "origin", str(engine_remote))
+    _git(engine_clone, "push", "-u", "origin", "main")
+    _git(engine_clone, "fetch", "origin")
+
+    monkeypatch.setattr(mu, "ENGINE", str(engine_clone))
+    res = md.check_engine(str(store))
+    assert res["status"] == "ok"
+    assert "no release tag" in res["detail"]
 
 
 def test_unlinked_repo_fails_link_with_init_hint(tmp_path, monkeypatch):

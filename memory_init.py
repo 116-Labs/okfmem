@@ -4087,14 +4087,19 @@ def update_nudge():
             with open(cache, "w", encoding="utf-8") as f:
                 f.write(today)  # stamp first: one attempt/day even when offline
             try:
-                _git_engine("fetch", "--quiet", timeout=5)
+                _git_engine("fetch", "--quiet", "--tags", "origin", timeout=5)
             except Exception:
                 pass  # offline / slow remote — fall back to local refs
 
-        behind = _git_engine("rev-list", "--count", f"HEAD..{upstream}").stdout.strip()
+        import memory_update as mu
+
+        tag = mu._latest_release()
+        if not tag:
+            return None
+        behind = _git_engine("rev-list", "--count", f"HEAD..{tag}").stdout.strip()
         if behind and behind != "0":
             return (
-                f"{behind} engine update(s) available on {upstream} — "
+                f"{behind} engine update(s) available ({tag}) — "
                 f"run `okfmem update`"
             )
     except Exception:

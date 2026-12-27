@@ -529,6 +529,7 @@ def test_init_links_okfmem_inbox_into_each_supported_harness_and_update_adds_it(
     monkeypatch.setattr(mu_upd, "_ensure_git_repo", lambda: None)
     monkeypatch.setattr(mu_upd, "_short", lambda ref="HEAD": "abc1234")
     monkeypatch.setattr(mu_upd, "_engine_branch_state", lambda: ("main", "main"))
+    monkeypatch.setattr(mu_upd, "_latest_release", lambda default=None: "v0.1.0")
     monkeypatch.setattr(mu_upd, "_git",
                         lambda *a, **kw: mx.subprocess.CompletedProcess(a, 0, "", ""))
 

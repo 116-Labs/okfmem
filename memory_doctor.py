@@ -563,10 +563,13 @@ def check_engine(store, now=None):
     up = _upstream_ro(engine)
     if not up:
         return _result("engine", "ok", "engine has no upstream configured", None)
-    cnt = _git_ro(engine, "rev-list", "--count", f"HEAD..{up}")
+    tag = mu._latest_release()
+    if not tag:
+        return _result("engine", "ok", "no release tag found on engine", None)
+    cnt = _git_ro(engine, "rev-list", "--count", f"HEAD..{tag}")
     behind = int(cnt.stdout.strip() or "0") if cnt.returncode == 0 else 0
     if behind > 0:
-        return _result("engine", "warn", f"engine is {behind} commit(s) behind {up}",
+        return _result("engine", "warn", f"engine is {behind} commit(s) behind {tag}",
                        "okfmem update")
     fetch_dt = _engine_last_fetch_dt(engine, up)
     if fetch_dt is None:
@@ -584,7 +587,7 @@ def check_engine(store, now=None):
         )
     short_cp = _git_ro(engine, "rev-parse", "--short", "HEAD")
     short = short_cp.stdout.strip() if short_cp.returncode == 0 else "?"
-    return _result("engine", "ok", f"engine up to date ({short}, tracking {up})", None)
+    return _result("engine", "ok", f"engine up to date ({short}, at {tag})", None)
 
 
 CHECKS = [
