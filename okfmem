@@ -9,8 +9,9 @@ Usage:
                                                  # commit + pull-rebase + push
   okfmem pull        [--quiet] [--store PATH]    # read-side sync: fetch + integrate, no commit needed
                                                  # both honour $OKFMEM_GIT_TOKEN[_<NAME>] — #140
-  okfmem update      [--check] [--main] [--store PATH]
-                                                 # fast-forward to latest release (or main) + re-run init
+  okfmem update      [--check] [--main] [--yes] [--store PATH]
+                                                 # move engine to the latest release + re-run init;
+                                                 # --main follows main instead — #340
   okfmem status                                  # alias for `init --status`
   okfmem doctor      [--fix] [--json] [--store PATH]
                                                  # check store, views & links; --fix repairs what is safe — #325
